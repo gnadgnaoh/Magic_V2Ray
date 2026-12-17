@@ -521,6 +521,14 @@ static void fill_pre_chain(ipt_tx *t, bool v6, int port, int web_port, const tp_
     if (web_port > 0)
         NOP(ipt_append(t, TP_PRE_CHAIN, &SPEC(.proto = IPPROTO_TCP, .dport_lo = web_port, .target = MVT_RETURN)));
 
+    /* Android sets net.ipv4.tcp_fwmark_accept=1: Xray's accepted sockets inherit the SYN's mark, PROXY_MARK
+     * included, so its SYN-ACK / data back to the app re-enter on `lo` still marked. xt_TPROXY would then find the
+     * app's own (non-transparent) socket in its ESTABLISHED lookup and DROP the packet: every TCP connect hangs
+     * while UDP (FakeUDP, unmarked) keeps working. A packet that belongs to an existing local TCP socket is
+     * delivered as-is (classic DIVERT); only TCP, since FakeUDP sockets bound to remote addresses would swallow
+     * UDP flows. Xray's own packets also get PROXY_MARK cleared in XRAY_TP_OUT as a second guard. */
+    NOP(ipt_append(t, TP_PRE_CHAIN, &SPEC(.in_if = "lo", .proto = IPPROTO_TCP, .sock_match = true, .target = MVT_RETURN)));
+
     /* Local traffic marked in XRAY_TP_OUT arrives on `lo` with PROXY_MARK: O(1) fast path. */
     static const int protos[2] = { IPPROTO_TCP, IPPROTO_UDP };
     for (int i = 0; i < 2; i++)
@@ -602,8 +610,13 @@ static void build_tproxy_mangle(ipt_tx *t, bool v6, int port, const tp_policy *p
 
     /* Outgoing local traffic chain (mangle/OUTPUT). */
     ensure_clean_chain(t, TP_OUT_CHAIN);
-    /* 1. Xray self bypass (both uid and gid: protects kernels < 4.3 without ambient caps too). */
+    /* 1. Xray self bypass (both uid and gid: protects kernels < 4.3 without ambient caps too). PROXY_MARK is
+     *    cleared first: with tcp_fwmark_accept the sockets Xray accepted carry it (see fill_pre_chain). */
+    NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.owner = true, .uid_lo = MV_XRAY_UID, .uid_hi = MV_XRAY_UID,
+                                          .target = MVT_MARK, .set_mark = 0, .set_mask = PROXY_MARK)));
     NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.owner = true, .uid_lo = MV_XRAY_UID, .uid_hi = MV_XRAY_UID, .target = MVT_RETURN)));
+    NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.gid_owner = true, .gid_lo = MV_XRAY_UID, .gid_hi = MV_XRAY_UID,
+                                          .target = MVT_MARK, .set_mark = 0, .set_mask = PROXY_MARK)));
     NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.gid_owner = true, .gid_lo = MV_XRAY_UID, .gid_hi = MV_XRAY_UID, .target = MVT_RETURN)));
     /* 2. Per-app exclusions (exclude.c). */
     NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_EXCLUDE_APP")));

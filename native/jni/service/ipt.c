@@ -593,10 +593,12 @@ static int parse_cidr(int family, const char *s, void *addr, void *mask)
 
 static void set_iface(char *name, unsigned char *mask, const char *spec)
 {
+    /* libxtables convention: the name keeps its trailing '+', the mask covers only the prefix. The kernel matches
+     * by mask alone; iptables >= 1.8.9 prints the stored name verbatim, so the '+' must stay to read back right. */
     char tmp[IFNAMSIZ]; size_t n;
     snprintf(tmp, sizeof tmp, "%s", spec);
     n = strlen(tmp);
-    if (n && tmp[n - 1] == '+') { tmp[--n] = 0; memset(mask, 0xff, n); }
+    if (n && tmp[n - 1] == '+') memset(mask, 0xff, n - 1);
     else memset(mask, 0xff, n + 1);
     memcpy(name, tmp, n);
 }

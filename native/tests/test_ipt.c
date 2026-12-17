@@ -211,6 +211,10 @@ static void tproxy_scenario(int family, bool v6)
                                .set_mark = 0x40000000u, .set_mask = 0x40000000u);
     ipt_spec div_sk = IPT_SPEC(.in_if = "lo", .proto = IPPROTO_TCP, .sock_match = true, .sock_transparent = true,
                                .target = MVT_MARK, .set_mark = 0x40000000u, .set_mask = 0x40000000u);
+    ipt_spec own_sk = IPT_SPEC(.in_if = "lo", .proto = IPPROTO_TCP, .sock_match = true, .target = MVT_RETURN);
+    ipt_spec clr_mk = IPT_SPEC(.owner = true, .uid_lo = 999909999u, .uid_hi = 999909999u,
+                               .target = MVT_MARK, .set_mark = 0, .set_mask = 0x40000000u);
+    ipt_spec wild_o = IPT_SPEC(.out_if = "rmnet+", .target = MVT_RETURN);
     ipt_spec gid_bp = IPT_SPEC(.gid_owner = true, .gid_lo = 999909999u, .gid_hi = 999909999u, .target = MVT_RETURN);
 
     ipt_tx *t = ipt_tx_begin(family, "mangle"); assert(t);
@@ -221,20 +225,27 @@ static void tproxy_scenario(int family, bool v6)
     assert(ipt_append(t, "XRAY_TP_PRE", &IPT_SPEC(.proto = IPPROTO_TCP, .target = MVT_TPROXY, .tproxy_port = 0)) == -EINVAL);
     assert(ipt_append(t, "XRAY_TP_PRE", &IPT_SPEC(.proto = IPPROTO_TCP, .target = MVT_TPROXY,
                                                    .tproxy_ip = v6 ? "127.0.0.1" : "::1", .tproxy_port = 810)) == -EINVAL);
+    OK(ipt_append(t, "XRAY_TP_PRE", &own_sk));
     OK(ipt_append(t, "XRAY_TP_PRE", &div_sk));
     OK(ipt_append(t, "XRAY_TP_PRE", &tp_tcp));
     OK(ipt_append(t, "XRAY_TP_PRE", &tp_udp));
+    OK(ipt_append(t, "XRAY_TP_OUT", &clr_mk));
     OK(ipt_append(t, "XRAY_TP_OUT", &gid_bp));
+    OK(ipt_append(t, "XRAY_TP_OUT", &wild_o));
     OK(ipt_insert(t, "PREROUTING", 1, &IPT_SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_TP_PRE")));
     OK(ipt_append(t, "OUTPUT", &IPT_SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_TP_OUT")));
     eagain_once = 1;   /* exercises spec_store copy/fixup of tproxy_ip under ASan */
     OK(ipt_tx_commit(t));
 
     t = ipt_tx_begin(family, "mangle"); assert(t);
+    assert(ipt_check(t, "XRAY_TP_PRE", &own_sk) == 0);
     assert(ipt_check(t, "XRAY_TP_PRE", &div_sk) == 0);
     assert(ipt_check(t, "XRAY_TP_PRE", &tp_tcp) == 0);
     assert(ipt_check(t, "XRAY_TP_PRE", &tp_udp) == 0);
+    assert(ipt_check(t, "XRAY_TP_OUT", &clr_mk) == 0);
     assert(ipt_check(t, "XRAY_TP_OUT", &gid_bp) == 0);
+    assert(ipt_check(t, "XRAY_TP_OUT", &wild_o) == 0);
+    assert(ipt_check(t, "XRAY_TP_OUT", &IPT_SPEC(.out_if = "rmnet", .target = MVT_RETURN)) == -ENOENT);
     OK(ipt_delete(t, "PREROUTING", &IPT_SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_TP_PRE")));
     OK(ipt_delete(t, "OUTPUT", &IPT_SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_TP_OUT")));
     OK(ipt_flush_chain(t, "XRAY_TP_PRE")); OK(ipt_delete_chain(t, "XRAY_TP_PRE"));
