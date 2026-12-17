@@ -1,27 +1,28 @@
 function applyI18n() {
+    const dict = i18n[currentLang] || i18n.en;
     document.querySelectorAll('[data-i18n]').forEach(el => {
         const key = el.getAttribute('data-i18n');
-        if (i18n[currentLang][key]) {
-            el.innerHTML = i18n[currentLang][key];
+        if (dict[key]) {
+            el.innerHTML = dict[key];
         }
     });
     document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
         const key = el.getAttribute('data-i18n-placeholder');
-        if (i18n[currentLang][key]) {
-            el.setAttribute('placeholder', i18n[currentLang][key]);
+        if (dict[key]) {
+            el.setAttribute('placeholder', dict[key]);
         }
     });
     document.querySelectorAll('[data-i18n-aria]').forEach(el => {
         const key = el.getAttribute('data-i18n-aria');
-        if (i18n[currentLang][key]) {
-            el.setAttribute('aria-label', i18n[currentLang][key]);
+        if (dict[key]) {
+            el.setAttribute('aria-label', dict[key]);
         }
     });
     document.querySelectorAll('[data-i18n-title]').forEach(el => {
         const key = el.getAttribute('data-i18n-title');
-        if (i18n[currentLang][key]) {
-            el.setAttribute('title', i18n[currentLang][key]);
-            el.setAttribute('aria-label', i18n[currentLang][key]);
+        if (dict[key]) {
+            el.setAttribute('title', dict[key]);
+            el.setAttribute('aria-label', dict[key]);
         }
     });
     const select = document.getElementById('lang-select');
@@ -46,39 +47,58 @@ function detectSystemLanguage() {
             // (zh, zh-CN, zh-SG, zh-Hans-*) is Simplified.
             return /(^|-)(tw|hk|mo|hant)(-|$)/.test(tag) ? 'zh-tw' : 'zh';
         }
-        if (i18n[base]) return base;
+        if (I18N_LANGS.includes(base)) return base;
     }
     return 'en';
 }
 
 // Explicit choice (advSettings.lang) wins; otherwise follow the system.
 function resolveLanguage() {
-    if (advSettings.lang && i18n[advSettings.lang]) return advSettings.lang;
+    if (advSettings.lang && I18N_LANGS.includes(advSettings.lang)) return advSettings.lang;
     return detectSystemLanguage();
 }
 
 function t(key, variables = {}) {
-    let text = i18n[currentLang][key] || i18n['en'][key] || key;
+    let text = (i18n[currentLang] && i18n[currentLang][key]) || i18n['en'][key] || key;
     Object.keys(variables).forEach(v => {
         text = text.replace(new RegExp(`{${v}}`, 'g'), variables[v]);
     });
     return text;
 }
 
+// Re-renders everything that holds translated text (after a language switch or once its file has loaded).
+function refreshLanguageUi() {
+    applyI18n();
+    if (typeof updateLanBypassSummary === 'function') updateLanBypassSummary();
+    if (typeof updateDnsSummary === 'function') updateDnsSummary();
+    if (typeof updateStatusDisplay === 'function') updateStatusDisplay();
+    if (typeof renderProfiles === 'function') renderProfiles();
+}
+
+// Makes `lang` the shown language, loading its strings file first when needed. fullRefresh: also re-render the
+// dynamic parts right away (a language switch); a file that arrives later always triggers that re-render.
+function useLanguage(lang, fullRefresh) {
+    currentLang = lang;
+    i18nRemember(lang);
+    if (i18n[lang]) {
+        if (fullRefresh) refreshLanguageUi(); else applyI18n();
+        return;
+    }
+    applyI18n();                                  // English fallback until the file is there
+    i18nEnsure(lang, () => {
+        if (currentLang === lang) refreshLanguageUi();    // unless the user switched again meanwhile
+    });
+}
+
 function changeLanguage(lang) {
     if (lang === 'auto') {
         delete advSettings.lang;          // back to following the system
-        currentLang = detectSystemLanguage();
+        lang = detectSystemLanguage();
     } else {
-        if (!i18n[lang]) return;
-        currentLang = lang;
+        if (!I18N_LANGS.includes(lang)) return;
         advSettings.lang = lang;
     }
-    applyI18n();
-    updateLanBypassSummary();
-    updateDnsSummary();
-    updateStatusDisplay();
-    renderProfiles();
+    useLanguage(lang, true);
     saveAdvancedSettingsForm(true); 
 }
 
@@ -86,7 +106,7 @@ function showLoading(textKey) {
     const overlay = document.getElementById('loading-overlay');
     const textEl = document.getElementById('loading-text');
     if (overlay && textEl) {
-        textEl.innerHTML = (typeof t === 'function' && i18n[currentLang]?.[textKey]) ? t(textKey) : textKey;
+        textEl.innerHTML = (typeof t === 'function' && (i18n[currentLang]?.[textKey] || i18n.en[textKey])) ? t(textKey) : textKey;
         overlay.style.display = 'flex';
     }
 }
@@ -4973,8 +4993,7 @@ function syncQueryStrategyHint() {
 
 function bindSettingsToFormView() {
     migrateDnsSettings();
-    currentLang = resolveLanguage();
-    applyI18n();
+    useLanguage(resolveLanguage());
 
     document.getElementById('set-loglevel').value = advSettings.loglevel || "none";
     document.getElementById('set-sniffing').checked = advSettings.sniffing;

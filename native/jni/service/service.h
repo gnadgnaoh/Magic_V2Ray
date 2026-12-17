@@ -24,6 +24,7 @@ void remove_backup_rule(void);                         /* pref RULE_BACKUP_PRIOR
 void print_netinfo(void);
 void iface_monitor_start(void);
 void iface_monitor_stop(void);
+void iface_monitor_ensure(void);                       /* start the shared netlink thread if it is not running */
 
 /* iface.c: routing table netd uses for an interface, -1 if none */
 int table_for_iface(const char *iface);
@@ -65,6 +66,7 @@ const char *const *tether_selectors(int *n);   /* interface names/prefixes ("ap+
 void tether_guard(bool on);                    /* reject forwarded traffic except through attached hotspot interfaces */
 int  tether_start(void);                       /* after the bridge is up; 0, or -1 when its tc programs are missing */
 void tether_stop(void);                        /* detach everything; the guard stays until tether_guard(false) */
+void tether_net_event(void);                   /* link/address change (from the iface.c netlink thread, no g_lock) */
 
 /* tproxy.c - the "tproxy" root engine (kernel xt_TPROXY + policy routing to lo) */
 #define TPROXY_PORT    810          /* default dokodemo-door TPROXY inbound port (helper.js) */
@@ -77,10 +79,15 @@ typedef struct {
     const char *const *skip6;  int n6;                 /* bypassed IPv6 LAN CIDRs */
 } tp_policy;
 bool tproxy_config_port(int *port_out);                /* true: the active config wants TPROXY */
+const char *mv_config_path(char *buf, size_t cap);     /* config xray runs (TUN copy while TPROXY fell back) */
+void tproxy_mark_broken(const char *why);              /* switch to the TUN fallback until the service restarts */
+bool tproxy_fallback_active(void);
+int  tproxy_selftest(int port);                        /* 0: a marked TCP connect reached Xray through TPROXY */
 int  tproxy_apply(int port, const tp_policy *p);
 void tproxy_clear(void);
 void tproxy_webui_sync(int port);
 void tproxy_root_direct(bool on);
+void tproxy_net_event(void);                           /* link/address change (from the iface.c netlink thread, no g_lock) */
 
 /* routing.c */
 int  apply_routing_rules(void);

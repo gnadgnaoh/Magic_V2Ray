@@ -282,7 +282,7 @@ static pid_t spawn_xray(int *dns_fd_out)
         char resolved[300], why[512];
         if (mv_xray_verify(xray, resolved, sizeof resolved, why, sizeof why) != 0) { log_msg("%s", why); return -1; }
     }
-    u_ov_path(cfg, sizeof cfg, CONFIG_NAME, DATADIR "/" CONFIG_NAME);   /* override session first */
+    mv_config_path(cfg, sizeof cfg);   /* override session first; the TUN copy while TPROXY fell back */
     char token[33];
     bool use_bpf = bpf_config_token(token);
     bool use_tproxy = !use_bpf && tproxy_config_port(NULL);
@@ -432,7 +432,7 @@ static bool config_ok(void)
 {
     struct stat st;
     char p[300];
-    u_ov_path(p, sizeof p, CONFIG_NAME, DATADIR "/" CONFIG_NAME);
+    mv_config_path(p, sizeof p);
     return stat(p, &st) == 0 && st.st_size > 0;
 }
 
@@ -459,11 +459,29 @@ int start_xray(void)
     int eng = bpf_config_token(token) ? ENG_BPF : (tproxy_config_port(&tp_port) ? ENG_TPROXY : ENG_TUN);
     if (eng == ENG_TPROXY) log_msg("xray (tproxy=:%d) started with pid %d", tp_port, (int)g_xray);
     else if (eng == ENG_BPF) log_msg("xray (bpf2socks) started with pid %d", (int)g_xray);
-    else log_msg("xray (tun=%s) started with pid %d", TUN_NAME, (int)g_xray);
+    else log_msg("xray (tun=%s) started with pid %d%s", TUN_NAME, (int)g_xray, tproxy_fallback_active() ? ", TPROXY fallback" : "");
+    static int s_fallback_depth;
     if (apply_routing_rules() != 0 && eng != ENG_TUN) {
         /* nothing would capture traffic: do not report "running" */
         stop_xray();
+        if (eng == ENG_TPROXY && s_fallback_depth == 0) {
+            tproxy_mark_broken("TPROXY rules could not be applied on this kernel");
+            s_fallback_depth++;
+            int r = start_xray();                  /* reads the TUN copy of the config now */
+            s_fallback_depth--;
+            return r;
+        }
         return -1;
+    }
+    if (eng == ENG_TPROXY && s_fallback_depth == 0 && tproxy_selftest(tp_port) != 0) {
+        tproxy_mark_broken("TPROXY self-test failed");
+        hold_traffic();
+        stop_xray();
+        s_fallback_depth++;
+        int r = start_xray();
+        s_fallback_depth--;
+        release_traffic();
+        return r;
     }
     g_active_eng = eng;
     g_active_tp_port = tp_port;

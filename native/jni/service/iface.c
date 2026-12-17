@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <linux/fib_rules.h>
+#include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -169,13 +170,15 @@ static int fallback_upstream(char *out, size_t cap)
     struct if_nameindex *ni = if_nameindex();
     char mobile[IF_NAMESIZE] = "", other[IF_NAMESIZE] = "";
     if (!ni) return -1;
+    nl_deftbl dt;
+    nl_deftbl_load(&dt);                       /* one route dump instead of two per interface */
     for (struct if_nameindex *i = ni; i->if_index && i->if_name; i++) {
         const char *n = i->if_name;
         if (!strcmp(n, "lo") || !strcmp(n, TUN_NAME) || !strncmp(n, "dummy", 5) || !strncmp(n, "tun", 3)) continue;
-        if (!is_iface_up(n)) continue;
         int tbl = table_for_iface(n);
-        if (tbl < 0 || !nl_rule_exists(AF_INET, NETD_IMPLICIT_PREF, false, 0, tbl)) continue;
-        if (!table_usable(tbl)) continue;
+        if (tbl <= 0 || !nl_deftbl_has(&dt, (uint32_t)tbl)) continue;
+        if (!is_iface_up(n)) continue;
+        if (!nl_rule_exists(AF_INET, NETD_IMPLICIT_PREF, false, 0, tbl)) continue;
         if (is_mobile_name(n)) { if (!mobile[0]) snprintf(mobile, sizeof mobile, "%s", n); }
         else if (!other[0]) snprintf(other, sizeof other, "%s", n);
     }
@@ -464,11 +467,30 @@ static void on_event(char *cur_act, char *cur_up, size_t cap)
     }
 }
 
+/* Drains the socket; returns a bitmask of what changed: 1 = route/rule, 2 = link/address. */
 static int drain(int fd)
 {
-    char buf[8192]; int n = 0;
-    while (recv(fd, buf, sizeof buf, MSG_DONTWAIT) > 0) n++;
-    return n;
+    char buf[8192] __attribute__((aligned(4))); int what = 0;
+    ssize_t r;
+    while ((r = recv(fd, buf, sizeof buf, MSG_DONTWAIT)) > 0) {
+        int left = (int)r;
+        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
+            switch (h->nlmsg_type) {
+            case RTM_NEWROUTE: case RTM_DELROUTE: case RTM_NEWRULE: case RTM_DELRULE: what |= 1; break;
+            case RTM_NEWLINK: case RTM_DELLINK: case RTM_NEWADDR: case RTM_DELADDR: what |= 2; break;
+            default: what |= 1; break;
+            }
+        }
+    }
+    return what;
+}
+
+/* Engines that follow addresses / hotspot interfaces (tproxy.c, tether.c) are driven from this one netlink
+ * thread instead of each keeping its own socket and 10 s poll timer. Called WITHOUT g_lock. */
+static void net_hooks(void)
+{
+    tproxy_net_event();
+    tether_net_event();
 }
 
 static void monitor_main(int stop_fd)
@@ -491,6 +513,7 @@ static void monitor_main(int stop_fd)
     } else log_msg("no active interface at startup");
     pthread_mutex_unlock(&g_lock);
 
+    unsigned idle_ticks = 0;
     for (;;) {
         struct pollfd p[2] = { { nl, POLLIN, 0 }, { stop_fd, POLLIN, 0 } };
         /* no network yet / rule not applied: re-check every 2 s; otherwise every 10 s as a safety net for missed events */
@@ -502,22 +525,26 @@ static void monitor_main(int stop_fd)
             pthread_mutex_lock(&g_lock);
             on_event(cur_act, cur_up, sizeof cur_act);
             pthread_mutex_unlock(&g_lock);
+            if (++idle_ticks % 6 == 0) net_hooks();     /* ~1 min safety net for a missed netlink message */
             continue;
         }
         if (!(p[0].revents & POLLIN)) continue;
-        drain(nl);
+        int what = drain(nl);
         /* Debounce: a handover emits dozens of messages; act once it goes quiet. */
         for (int absorbed = 0; absorbed < 200; absorbed++) {
             struct pollfd q[2] = { { nl, POLLIN, 0 }, { stop_fd, POLLIN, 0 } };
             int r = poll(q, 2, 1000);
             if (r <= 0 || q[1].revents) break;
-            drain(nl);
+            what |= drain(nl);
         }
         if (worker_wait(stop_fd, 0)) break;
-        real_iface_poll(true);
+        /* GetRealInterface (app_process, ~1 s) only when routing changed: IPv6 RAs refresh addresses every
+         * couple of minutes on cellular and must not spawn it each time. */
+        if (what & 1) real_iface_poll(true);
         pthread_mutex_lock(&g_lock);
         on_event(cur_act, cur_up, sizeof cur_act);
         pthread_mutex_unlock(&g_lock);
+        net_hooks();
     }
     close(nl);
     log_msg("interface monitor exiting");
@@ -528,5 +555,10 @@ void iface_monitor_start(void)
     worker_stop(&g_mon);
     if (worker_start(&g_mon, "monitor_net_interfaces", monitor_main) == 0)
         log_msg("interface monitor running");
+}
+/* Engines that depend on the shared netlink thread make sure it runs (it may have been stopped by hand). */
+void iface_monitor_ensure(void)
+{
+    if (!g_mon.started) iface_monitor_start();
 }
 void iface_monitor_stop(void) { worker_stop(&g_mon); log_msg("interface monitor stopped"); }

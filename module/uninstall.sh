@@ -73,7 +73,7 @@ for bin in "$iptables" "$ip6tables"; do
     drop_chain "$bin" filter INPUT   XRAY_TP_IN
     drop_chain "$bin" filter OUTPUT  XRAY_TP_V6BLK
     drop_chain "$bin" filter FORWARD XRAY_TP_FWD
-    for sub in XRAY_TP_HS XRAY_TP_NET XRAY_TP_LOCAL; do
+    for sub in XRAY_TP_CLS XRAY_TP_HS XRAY_TP_NET XRAY_TP_LOCAL; do
         $bin -t mangle -F "$sub" 2>/dev/null
         $bin -t mangle -X "$sub" 2>/dev/null
     done

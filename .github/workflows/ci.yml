@@ -6,6 +6,11 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A newer push to a dev* branch makes the running build of that branch pointless: cancel it.
+concurrency:
+  group: ${{ startsWith(github.ref, 'refs/heads/dev') && format('ci-{0}', github.ref) || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/dev') }}
+
 jobs:
   shell:
     name: Shell scripts
@@ -87,7 +92,7 @@ jobs:
 
       - name: Syntax check
         run: |
-          for f in app/src/main/assets/webroot/*.js; do
+          for f in app/src/main/assets/webroot/*.js app/src/main/assets/webroot/i18n/*.js; do
             echo "== $f"
             node --check "$f"
           done
@@ -219,11 +224,11 @@ jobs:
           grep '^version=' module/module.prop
 
       - name: Stamp prerelease version (dev only)
-        if: github.ref == 'refs/heads/dev'
+        if: startsWith(github.ref, 'refs/heads/dev')
         run: |
           set -e
           base=$(sed -n 's/^version=//p' module/module.prop | head -n 1 | tr -d '\r' | awk '{print $1}')
-          sed -i "s|^version=.*|version=${base}-dev-${GITHUB_SHA::8}|" module/module.prop
+          sed -i "s|^version=.*|version=${base}-${GITHUB_REF_NAME}-${GITHUB_SHA::8}|" module/module.prop
           grep '^version=' module/module.prop
 
       - uses: actions/setup-java@v4
@@ -243,13 +248,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.4.1'
-          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/alpha' && github.ref != 'refs/heads/dev' }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/alpha' && !startsWith(github.ref, 'refs/heads/dev') }}
 
       - name: NDK revision
         id: ndk
         run: |
           echo "rev=$(sed -n 's/^Pkg.Revision *= *//p' "$ANDROID_NDK_HOME/source.properties")" >> "$GITHUB_OUTPUT"
-          if [ "$GITHUB_REF" = "refs/heads/dev" ]; then echo "abis=arm64" >> "$GITHUB_OUTPUT"; else echo "abis=all" >> "$GITHUB_OUTPUT"; fi
+          if [ "${GITHUB_REF#refs/heads/dev}" != "$GITHUB_REF" ]; then echo "abis=arm64" >> "$GITHUB_OUTPUT"; else echo "abis=all" >> "$GITHUB_OUTPUT"; fi
 
       # Independent per-component caches so editing service/*.c or WebUI never forces
       # a 4-ABI rebuild of Xray-core, BoringSSL+libcurl, bpf2socks, or BusyBox.
@@ -309,6 +314,18 @@ jobs:
             exit 1
           fi
 
+      # Go PGO profile for xray (see .github/scripts/gen-xray-pgo.sh): regenerated only when Xray-core changes.
+      - name: Cache Xray PGO profile
+        id: pgo-cache
+        uses: actions/cache@v4
+        with:
+          path: .pgo/xray.pgo
+          key: xray-pgo-v1-${{ hashFiles('core/xray-core/**', '.github/scripts/gen-xray-pgo.sh') }}
+
+      - name: Generate Xray PGO profile
+        if: steps.pgo-cache.outputs.cache-hit != 'true'
+        run: bash .github/scripts/gen-xray-pgo.sh .pgo/xray.pgo
+
       - name: Restore busybox cache
         id: bb-cache
         uses: actions/cache/restore@v4
@@ -320,7 +337,8 @@ jobs:
 
       - name: Run release packager
         env:
-          MV_ABIS: ${{ github.ref == 'refs/heads/dev' && 'arm64-v8a' || '' }}
+          MV_ABIS: ${{ startsWith(github.ref, 'refs/heads/dev') && 'arm64-v8a' || '' }}
+          MV_XRAY_PGO: .pgo/xray.pgo
           MV_KEYSTORE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.MV_KEYSTORE_PASSWORD || '' }}
           MV_KEY_ALIAS: ${{ github.event_name != 'pull_request' && secrets.MV_KEY_ALIAS || '' }}
           MV_KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.MV_KEY_PASSWORD || '' }}
@@ -350,7 +368,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload x86_64 artifact
-        if: github.ref != 'refs/heads/dev'
+        if: ${{ !startsWith(github.ref, 'refs/heads/dev') }}
         uses: actions/upload-artifact@v4
         with:
           name: magic_v2ray-x86_64
@@ -358,7 +376,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload armeabi-v7a artifact
-        if: github.ref != 'refs/heads/dev'
+        if: ${{ !startsWith(github.ref, 'refs/heads/dev') }}
         uses: actions/upload-artifact@v4
         with:
           name: magic_v2ray-armeabi-v7a
@@ -366,7 +384,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload x86 artifact
-        if: github.ref != 'refs/heads/dev'
+        if: ${{ !startsWith(github.ref, 'refs/heads/dev') }}
         uses: actions/upload-artifact@v4
         with:
           name: magic_v2ray-x86
@@ -374,7 +392,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload universal artifact
-        if: github.ref != 'refs/heads/dev'
+        if: ${{ !startsWith(github.ref, 'refs/heads/dev') }}
         uses: actions/upload-artifact@v4
         with:
           name: magic_v2ray-universal
@@ -385,7 +403,7 @@ jobs:
   # Only core/xray-core is needed, so the Android submodules are not fetched.
   windows:
     name: Build Windows installer (.exe)
-    if: github.ref != 'refs/heads/dev'
+    if: ${{ !startsWith(github.ref, 'refs/heads/dev') }}
     runs-on: ubuntu-latest
     needs: [webui]
     steps:
@@ -514,11 +532,11 @@ jobs:
       name: Publish Dev Pre-release (arm64-v8a)
       runs-on: ubuntu-latest
       needs: [build]
-      if: github.ref == 'refs/heads/dev'
+      if: startsWith(github.ref, 'refs/heads/dev')
       permissions:
         contents: write
       concurrency:
-        group: dev-prerelease
+        group: dev-prerelease-${{ github.ref_name }}
         cancel-in-progress: false
       steps:
         - uses: actions/checkout@v4
@@ -536,9 +554,10 @@ jobs:
           run: |
             set -e
             base=$(sed -n 's/^version=//p' module/module.prop | head -n 1 | tr -d '\r' | awk '{print $1}')
-            tag="${base}-dev-${GITHUB_SHA::8}"
+            tag="${base}-${GITHUB_REF_NAME}-${GITHUB_SHA::8}"
             echo "tag=$tag" >> "$GITHUB_OUTPUT"
-            echo "title=${tag} (TPROXY arm64-v8a Pre-release)" >> "$GITHUB_OUTPUT"
+            echo "title=${tag} (arm64-v8a Pre-release)" >> "$GITHUB_OUTPUT"
+            ( cd dist && sha256sum *-arm64-v8a.apk > "$(ls *-arm64-v8a.apk | head -n1).sha256" )
             commits=$(git log --pretty=format:'- %s (%h)' "origin/alpha..${GITHUB_SHA}" 2>/dev/null || git log -n 5 --pretty=format:'- %s (%h)')
             {
               printf '## Magic V2Ray `%s` — Pre-release (`arm64-v8a`)\n\n' "$tag"
@@ -561,6 +580,7 @@ jobs:
             fail_on_unmatched_files: true
             files: |
               dist/*-arm64-v8a.apk
+              dist/*-arm64-v8a.apk.sha256
 
         - name: Publish Pre-release
           env:

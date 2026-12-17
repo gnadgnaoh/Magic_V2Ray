@@ -31,6 +31,9 @@ _Static_assert(sizeof(struct mv_xt_tproxy_info_v0) == 16, "xt_tproxy_target_info
 _Static_assert(sizeof(struct mv_xt_tproxy_info_v1) == 28, "xt_tproxy_target_info_v1 ABI");
 struct mv_xt_socket_mtinfo1 { uint8_t flags; };
 enum { MV_XT_SOCKET_TRANSPARENT = 1 << 0, MV_XT_SOCKET_NOWILDCARD = 1 << 1 };
+/* xt_connmark rev 1 (match) / xt_CONNMARK rev 1 (target): stable since Linux 2.6.35 */
+struct mv_xt_connmark_mtinfo1 { uint32_t mark, mask; uint8_t invert; };
+struct mv_xt_connmark_tginfo1 { uint32_t ctmark, ctmask, nfmask; uint8_t mode; };
 #include <linux/netfilter_ipv4/ip_tables.h>
 #include <linux/netfilter_ipv4/ipt_REJECT.h>
 #include <linux/netfilter_ipv6/ip6_tables.h>
@@ -715,6 +718,12 @@ static int build_rule(ipt_tx *t, const ipt_spec *s, xrule *out)
         }
         if ((rc = add_match(&b, "owner", 1, &d, sizeof d)) < 0) goto fail;
     }
+    if (s->connmark_match) {
+        struct mv_xt_connmark_mtinfo1 d;
+        memset(&d, 0, sizeof d);
+        d.mark = s->connmark_val; d.mask = s->connmark_mask ? s->connmark_mask : 0xffffffffu; d.invert = s->connmark_inv ? 1 : 0;
+        if ((rc = add_match(&b, "connmark", 1, &d, sizeof d)) < 0) goto fail;
+    }
     if (s->sock_match) {
         struct mv_xt_socket_mtinfo1 d = { 0 };
         if (s->sock_transparent) d.flags |= MV_XT_SOCKET_TRANSPARENT;
@@ -779,6 +788,15 @@ static int build_rule(ipt_tx *t, const ipt_spec *s, xrule *out)
         memset(&d, 0, sizeof d);
         d.rangesize = 1;
         rc = add_target(&b, "REDIRECT", 0, &d, sizeof d); break; }
+    case MVT_CONNMARK: {
+        if (s->cm_mode < MV_CM_SET || s->cm_mode > MV_CM_RESTORE) { rc = -EINVAL; goto fail; }
+        struct mv_xt_connmark_tginfo1 d;
+        memset(&d, 0, sizeof d);
+        d.ctmark = s->cm_ctmark;
+        d.ctmask = s->cm_ctmask ? s->cm_ctmask : 0xffffffffu;
+        d.nfmask = s->cm_nfmask ? s->cm_nfmask : 0xffffffffu;
+        d.mode = (uint8_t)s->cm_mode;
+        rc = add_target(&b, "CONNMARK", 1, &d, sizeof d); break; }
     case MVT_TPROXY: {
         if ((s->proto != IPPROTO_TCP && s->proto != IPPROTO_UDP) || !s->tproxy_port) { rc = -EINVAL; goto fail; }
         uint32_t mask = s->set_mask ? s->set_mask : (s->set_mark ? 0xffffffffu : 0);

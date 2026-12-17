@@ -25,11 +25,44 @@
 static char g_token[33];           /* token of the running bridge */
 static volatile int g_stopping;
 
-/* 32 lowercase hex digits of the flow account's password, from the config xray is about to run. */
+/* 32 lowercase hex digits of the flow account's password, from the config xray is about to run.
+ * Start/reload ask several times in a row: answered from the last parse while the file is unchanged. */
+static bool bpf_config_token_parse(const char *path, char out[33]);
+
 bool bpf_config_token(char out[33])
 {
     char path[300];
-    u_ov_path(path, sizeof path, CONFIG_NAME, DATADIR "/" CONFIG_NAME);
+    mv_config_path(path, sizeof path);
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static struct { char path[300]; dev_t dev; ino_t ino; off_t size; long ms, mns; bool valid, ok; char tok[33]; } c;
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        pthread_mutex_lock(&mu);
+        if (c.valid && !strcmp(c.path, path) && c.dev == st.st_dev && c.ino == st.st_ino && c.size == st.st_size &&
+            c.ms == (long)st.st_mtim.tv_sec && c.mns == (long)st.st_mtim.tv_nsec) {
+            bool ok = c.ok;
+            if (ok) memcpy(out, c.tok, 33);
+            pthread_mutex_unlock(&mu);
+            return ok;
+        }
+        pthread_mutex_unlock(&mu);
+    }
+    char tok[33] = "";
+    bool ok = bpf_config_token_parse(path, tok);
+    if (stat(path, &st) == 0) {
+        pthread_mutex_lock(&mu);
+        snprintf(c.path, sizeof c.path, "%s", path);
+        c.dev = st.st_dev; c.ino = st.st_ino; c.size = st.st_size;
+        c.ms = (long)st.st_mtim.tv_sec; c.mns = (long)st.st_mtim.tv_nsec;
+        c.ok = ok; memcpy(c.tok, tok, 33); c.valid = true;
+        pthread_mutex_unlock(&mu);
+    }
+    if (ok) memcpy(out, tok, 33);
+    return ok;
+}
+
+static bool bpf_config_token_parse(const char *path, char out[33])
+{
     size_t cap = 4 << 20;
     char *s = malloc(cap);
     if (!s) return false;

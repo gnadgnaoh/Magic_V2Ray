@@ -57,6 +57,12 @@ int  nl_route_add_default(int family, uint32_t table, const char *dev, const voi
 int  nl_route_del_default(int family, uint32_t table, const char *dev, uint32_t metric);
 /* true when the table has a unicast default route through a device (v4 or v6 per family) */
 bool nl_table_has_default(int family, uint32_t table);
+/* One-dump snapshot of every table holding a unicast default route (v4 and v6 together): callers that test many
+ * tables in a row use this instead of nl_table_has_default(), which dumps the whole routing table per call. */
+#define NL_DEFTBL_MAX 256
+typedef struct { uint32_t t[NL_DEFTBL_MAX]; int n; bool ok; } nl_deftbl;
+void nl_deftbl_load(nl_deftbl *s);
+bool nl_deftbl_has(const nl_deftbl *s, uint32_t table);
 
 enum { NL_ADDR_NODAD = 1, NL_ADDR_NOPREFIXROUTE = 2 };
 int  nl_addr_add(int family, const char *dev, const void *addr, int plen, int flags, bool replace);

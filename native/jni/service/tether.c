@@ -11,7 +11,7 @@
  *   - the FORWARD guard: forwarded traffic is rejected except through interfaces that carry our filters, so a
  *     hotspot that is not covered (name not recognised, attach failed, restart in progress) fails closed.
  *
- * A monitor thread re-checks everything on link / address changes and every 10 s. The filters hold references to the
+ * The shared netlink thread of iface.c re-checks everything on link / address changes (and about once a minute). The filters hold references to the
  * programs of one bridge run: after a bridge restart everything is detached (tether_stop) and attached again
  * (tether_start). Token prefixes and the bridge port are the defaults of bpf2socks (bpf.c does not override them). */
 #include "service.h"
@@ -88,7 +88,6 @@ typedef struct {
 typedef struct { int fam; uint8_t addr[16]; int plen; char dev[IF_NAMESIZE]; } rt_t;
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;     /* never held together with g_lock: the worker does not take that one */
-static worker_t g_wk;
 static att_t g_att[MAX_IF];
 static int g_natt;
 static rt_t g_rt[MAX_RT];
@@ -318,9 +317,9 @@ static void unprep_iface(const att_t *a)
 }
 
 /* A network with a default route (table 1000 + ifindex in netd) is an upstream, not a hotspot. */
-static bool is_upstream(unsigned idx)
+static bool is_upstream(const nl_deftbl *dt, unsigned idx)
 {
-    return nl_table_has_default(AF_INET, ANDROID_TABLE_BASE + idx) || nl_table_has_default(AF_INET6, ANDROID_TABLE_BASE + idx);
+    return nl_deftbl_has(dt, ANDROID_TABLE_BASE + idx);
 }
 
 static int detect(char names[][IF_NAMESIZE], unsigned *idxs, int max)
@@ -328,9 +327,11 @@ static int detect(char names[][IF_NAMESIZE], unsigned *idxs, int max)
     struct if_nameindex *all = if_nameindex();
     int n = 0;
     if (!all) return 0;
+    nl_deftbl dt;
+    nl_deftbl_load(&dt);                       /* one route dump for every interface */
     for (struct if_nameindex *i = all; i->if_index && n < max; i++) {
         if (!is_tether_name(i->if_name) || !strcmp(i->if_name, TUN_NAME)) continue;
-        if (is_upstream(i->if_index)) continue;
+        if (is_upstream(&dt, i->if_index)) continue;
         snprintf(names[n], IF_NAMESIZE, "%s", i->if_name);
         idxs[n++] = i->if_index;
     }
@@ -563,36 +564,13 @@ static int sync_all(void)
 
 /* ================================================================ monitor === */
 
-static void monitor_main(int stop_fd)
+/* Link / address changes arrive from the shared netlink thread of iface.c (plus a ~1 min safety tick). It never
+ * holds g_lock while calling this, matching the rule above for g_mu. */
+void tether_net_event(void)
 {
-    int nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE);
-    if (nl >= 0) {
-        struct sockaddr_nl sa = { .nl_family = AF_NETLINK, .nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR };
-        if (bind(nl, (struct sockaddr *)&sa, sizeof sa) < 0) { close(nl); nl = -1; }
-    }
-    if (nl < 0) log_msg("tether: no link notifications (%s), checking every 10 s", strerror(errno));
-    for (;;) {
-        struct pollfd p[2] = { { stop_fd, POLLIN, 0 }, { nl, POLLIN, 0 } };
-        int pr = poll(p, nl >= 0 ? 2 : 1, 10000);
-        if (pr < 0 && errno != EINTR) break;
-        if (p[0].revents) break;
-        if (pr > 0 && nl >= 0 && (p[1].revents & POLLIN)) {
-            char b[8192];
-            while (recv(nl, b, sizeof b, MSG_DONTWAIT) > 0) {}
-            /* debounce: bringing a hotspot up emits a burst of link / address messages */
-            for (int i = 0; i < 20; i++) {
-                if (worker_wait(stop_fd, 300)) goto out;
-                struct pollfd q = { nl, POLLIN, 0 };
-                if (poll(&q, 1, 0) <= 0) break;
-                while (recv(nl, b, sizeof b, MSG_DONTWAIT) > 0) {}
-            }
-        }
-        pthread_mutex_lock(&g_mu);
-        if (g_started) (void)sync_all();
-        pthread_mutex_unlock(&g_mu);
-    }
-out:
-    if (nl >= 0) close(nl);
+    pthread_mutex_lock(&g_mu);
+    if (g_started) (void)sync_all();
+    pthread_mutex_unlock(&g_mu);
 }
 
 /* ================================================================ lifecycle === */
@@ -601,7 +579,6 @@ out:
  * switched on later is picked up by the monitor. Returns 0, or -1 when the bridge's tc programs are missing. */
 int tether_start(void)
 {
-    worker_stop(&g_wk);
     pthread_mutex_lock(&g_mu);
     g_pin_warned = false;
     memset(g_failed, 0, sizeof g_failed);
@@ -610,7 +587,7 @@ int tether_start(void)
     g_started = true;
     int rc = sync_all();
     pthread_mutex_unlock(&g_mu);
-    if (worker_start(&g_wk, "tether_monitor", monitor_main) != 0) log_msg("tether: monitor thread did not start");
+    iface_monitor_ensure();                      /* hotspot interfaces coming and going are reported through it */
     return rc < 0 ? -1 : 0;
 }
 
@@ -618,7 +595,6 @@ int tether_start(void)
  * The forward guard stays as it is, now without any exception, until tether_guard(false). */
 void tether_stop(void)
 {
-    worker_stop(&g_wk);                          /* never with g_lock held; takes g_mu itself */
     pthread_mutex_lock(&g_mu);
     bool stale = g_started || u_exists(MARKER);
     g_started = false;

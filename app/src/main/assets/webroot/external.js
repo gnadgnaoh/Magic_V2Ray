@@ -855,7 +855,7 @@ function openAppLog(app) {
             const text = document.createElement('div');
             text.className = 'access-log-text';
             const key = 'applog_' + e.k;
-            text.textContent = (typeof i18n !== 'undefined' && i18n[currentLang] && key in i18n[currentLang]) ? t(key) : String(e.k);
+            text.textContent = (typeof i18n !== 'undefined' && ((i18n[currentLang] && key in i18n[currentLang]) || (i18n.en && key in i18n.en))) ? t(key) : String(e.k);
             if (e.d) {
                 const d = document.createElement('small');
                 d.textContent = e.d;

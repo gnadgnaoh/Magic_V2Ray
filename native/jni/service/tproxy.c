@@ -42,6 +42,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -49,6 +50,7 @@
 #define NOP(x) ((void)(x))
 
 #define TP_OUT_CHAIN    "XRAY_TP_OUT"
+#define TP_CLS_CHAIN    "XRAY_TP_CLS"   /* classifier: only NEW flows walk it when connmark is available */
 #define TP_PRE_CHAIN    "XRAY_TP_PRE"
 #define TP_HS_CHAIN     "XRAY_TP_HS"
 #define TP_LOCAL_CHAIN  "XRAY_TP_LOCAL"
@@ -89,11 +91,9 @@ typedef struct {
     int nrt;
 } tp_dyn_t;
 
-/* Lock order: g_lock (caller) -> g_tp_mu -> ipt.c glock.
- * The monitor thread NEVER acquires g_lock, so worker_stop(&g_tp_wk) called
- * outside g_tp_mu cannot deadlock with stop_xray()/clear_routing_rules(). */
+/* Lock order: g_lock (caller) -> g_tp_mu -> ipt.c glock. tproxy_net_event() runs on the iface.c netlink thread
+ * WITHOUT g_lock, so it can never deadlock with stop_xray()/clear_routing_rules(). */
 static pthread_mutex_t g_tp_mu = PTHREAD_MUTEX_INITIALIZER;
-static worker_t g_tp_wk;
 static bool g_tp_active;
 static bool g_tp_have6;
 static bool g_tp_ipv6;
@@ -101,6 +101,7 @@ static bool g_tp_tether;
 static bool g_tp_root_direct;
 static int  g_tp_port;
 static int  g_tp_web_port;
+static bool g_tp_cm4, g_tp_cm6;   /* CONNMARK target + connmark match usable (per family) */
 static char g_tp_bypass[8][IF_NAMESIZE];
 static int  g_tp_nbypass;
 static tp_dyn_t g_dyn;
@@ -179,60 +180,229 @@ static int obj_top_port(const char *s, const char *end)
     return 0;
 }
 
-bool tproxy_config_port(int *port_out)
+/* Finds the inbound object that asks for TPROXY (`"tproxy": "tproxy"` in its sockopt) in a config text.
+ * [*os, *oe) is the object's span; *port its top-level port (TPROXY_PORT when absent). */
+static bool tp_find_inbound(const char *buf, size_t n, size_t *os_out, size_t *oe_out, int *port_out)
 {
-    char path[300];
-    u_ov_path(path, sizeof path, CONFIG_NAME, DATADIR "/" CONFIG_NAME);
-    size_t cap = 4 << 20;
-    char *buf = malloc(cap);
-    if (!buf) return false;
-    int n = u_read(path, buf, cap - 1);
-    bool found = false;
-    int port = TPROXY_PORT;
-    if (n > 0) {
-        buf[n] = 0;
-        const char *end = buf + n, *p = buf;
-        while (p < end && !found) {
-            if (*p != '"') { p++; continue; }
-            const char *ks = p + 1, *ke = skip_str(ks, end);
-            p = skip_ws(ke, end);
-            if ((size_t)(ke - 1 - ks) == 8 && !memcmp(ks, "inbounds", 8) && p < end && *p == ':') {
-                p = skip_ws(p + 1, end);
-                if (p < end && *p == '[') {
+    const char *end = buf + n, *p = buf;
+    while (p < end) {
+        if (*p != '"') { p++; continue; }
+        const char *ks = p + 1, *ke = skip_str(ks, end);
+        p = skip_ws(ke, end);
+        if (!((size_t)(ke - 1 - ks) == 8 && !memcmp(ks, "inbounds", 8) && p < end && *p == ':')) continue;
+        p = skip_ws(p + 1, end);
+        if (p >= end || *p != '[') continue;
+        p++;
+        int arr_depth = 1;
+        while (p < end && arr_depth > 0) {
+            if (*p == '"') { p = skip_str(p + 1, end); continue; }
+            if (*p == '[') { arr_depth++; p++; continue; }
+            if (*p == ']') { arr_depth--; p++; continue; }
+            if (*p == '{' && arr_depth == 1) {
+                const char *os = p++;
+                int od = 1;
+                while (p < end && od > 0) {
+                    if (*p == '"') { p = skip_str(p + 1, end); continue; }
+                    if (*p == '{') od++;
+                    else if (*p == '}') od--;
                     p++;
-                    int arr_depth = 1;
-                    while (p < end && arr_depth > 0) {
-                        if (*p == '"') { p = skip_str(p + 1, end); continue; }
-                        if (*p == '[' && arr_depth > 0) { arr_depth++; p++; continue; }
-                        if (*p == ']') { arr_depth--; p++; continue; }
-                        if (*p == '{' && arr_depth == 1) {
-                            const char *os = p++;
-                            int od = 1;
-                            while (p < end && od > 0) {
-                                if (*p == '"') { p = skip_str(p + 1, end); continue; }
-                                if (*p == '{') od++;
-                                else if (*p == '}') od--;
-                                p++;
-                            }
-                            if (obj_has_kv_str(os, p, "tproxy", "tproxy")) {
-                                int op = obj_top_port(os, p);
-                                if (op > 0) port = op;
-                                found = true;
-                                break;
-                            }
-                            continue;
-                        }
-                        p++;
-                    }
                 }
+                if (obj_has_kv_str(os, p, "tproxy", "tproxy")) {
+                    int op = obj_top_port(os, p);
+                    if (os_out) *os_out = (size_t)(os - buf);
+                    if (oe_out) *oe_out = (size_t)(p - buf);
+                    if (port_out) *port_out = op > 0 ? op : TPROXY_PORT;
+                    return true;
+                }
+                continue;
             }
+            p++;
         }
     }
+    return false;
+}
+
+static char *read_config(const char *path, int *len)
+{
+    size_t cap = 4 << 20;
+    char *buf = malloc(cap);
+    if (!buf) return NULL;
+    int n = u_read(path, buf, cap - 1);
+    if (n <= 0) { free(buf); return NULL; }
+    buf[n] = 0;
+    *len = n;
+    return buf;
+}
+
+typedef struct { dev_t dev; ino_t ino; off_t size; long ms, mns; } file_id;
+static bool file_id_get(const char *path, file_id *id)
+{
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+    id->dev = st.st_dev; id->ino = st.st_ino; id->size = st.st_size;
+    id->ms = (long)st.st_mtim.tv_sec; id->mns = (long)st.st_mtim.tv_nsec;
+    return true;
+}
+static bool file_id_eq(const file_id *a, const file_id *b)
+{
+    return a->dev == b->dev && a->ino == b->ino && a->size == b->size && a->ms == b->ms && a->mns == b->mns;
+}
+
+/* Start / reload ask 2-3 times in a row: answer from the last parse while the file is unchanged. */
+static bool tp_cfg_cached(const char *path, int *port_out)
+{
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static struct { char path[300]; file_id id; bool valid, found; int port; } c;
+    file_id id;
+    bool have = file_id_get(path, &id);
+    pthread_mutex_lock(&mu);
+    if (have && c.valid && !strcmp(c.path, path) && file_id_eq(&c.id, &id)) {
+        bool f = c.found; int pt = c.port;
+        pthread_mutex_unlock(&mu);
+        if (f && port_out) *port_out = pt;
+        return f;
+    }
+    pthread_mutex_unlock(&mu);
+    int len = 0, port = TPROXY_PORT;
+    char *buf = read_config(path, &len);
+    bool found = buf && tp_find_inbound(buf, (size_t)len, NULL, NULL, &port);
     free(buf);
+    if (have) {
+        pthread_mutex_lock(&mu);
+        snprintf(c.path, sizeof c.path, "%s", path);
+        c.id = id; c.found = found; c.port = port; c.valid = true;
+        pthread_mutex_unlock(&mu);
+    }
     if (found && port_out) *port_out = port;
     return found;
 }
 
+/* ============================================ TPROXY -> TUN fallback === */
+/* When this kernel cannot run TPROXY (no xt_TPROXY, rules rejected) or the post-start self-test sees no TCP
+ * connection reach Xray, the engine is switched to TUN for the rest of this service run: the active config is
+ * copied with its TPROXY inbound replaced by a TUN inbound (same tag, same sniffing), and every reader of the
+ * config path (spawn_xray, the engine detectors) is given that copy. A config without TPROXY (user picked
+ * another engine) is used as-is again. Cleared when the service restarts (reboot). */
+#define TP_FALLBACK_CONFIG RUN_DIR "/config.tunfallback.json"
+static pthread_mutex_t g_fb_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool g_fb_on;
+static file_id g_fb_src;
+static char g_fb_src_path[300];
+
+void tproxy_mark_broken(const char *why)
+{
+    pthread_mutex_lock(&g_fb_mu);
+    if (!g_fb_on) log_msg("tproxy: %s -> switching this device to the TUN engine until the service restarts", why);
+    g_fb_on = true;
+    g_fb_src_path[0] = 0;              /* force a rebuild of the copy */
+    pthread_mutex_unlock(&g_fb_mu);
+}
+
+bool tproxy_fallback_active(void)
+{
+    pthread_mutex_lock(&g_fb_mu);
+    bool on = g_fb_on;
+    pthread_mutex_unlock(&g_fb_mu);
+    return on;
+}
+
+/* `"sniffing": {...}` of the inbound object [os, oe), copied verbatim; NULL when absent. */
+static char *dup_sniffing(const char *os, const char *oe)
+{
+    int depth = 0;
+    for (const char *p = os; p < oe; ) {
+        if (*p == '"') {
+            const char *ks = p + 1, *ke = skip_str(ks, oe);
+            if (depth == 1 && (size_t)(ke - 1 - ks) == 8 && !memcmp(ks, "sniffing", 8)) {
+                const char *q = skip_ws(ke, oe);
+                if (q < oe && *q == ':') {
+                    q = skip_ws(q + 1, oe);
+                    if (q < oe && *q == '{') {
+                        const char *s = q; int d = 0;
+                        while (q < oe) {
+                            if (*q == '"') { q = skip_str(q + 1, oe); continue; }
+                            if (*q == '{') d++;
+                            else if (*q == '}' && --d == 0) { q++; break; }
+                            q++;
+                        }
+                        return strndup(s, (size_t)(q - s));
+                    }
+                }
+            }
+            p = ke;
+            continue;
+        }
+        if (*p == '{' || *p == '[') depth++;
+        else if (*p == '}' || *p == ']') depth--;
+        p++;
+    }
+    return NULL;
+}
+
+static bool write_tun_fallback(const char *src)
+{
+    int len = 0;
+    char *buf = read_config(src, &len);
+    if (!buf) return false;
+    size_t os = 0, oe = 0;
+    bool ok = false;
+    if (tp_find_inbound(buf, (size_t)len, &os, &oe, NULL)) {
+        char mv[16] = ""; int mtu = 1350;
+        if (settings_query("mtu", mv, sizeof mv) && mv[0]) mtu = atoi(mv);
+        if (mtu < 1280 || mtu > 9000) mtu = 1350;
+        char *sniff = dup_sniffing(buf + os, buf + oe);
+        char tmp[320];
+        snprintf(tmp, sizeof tmp, "%s.new", TP_FALLBACK_CONFIG);
+        FILE *f = fopen(tmp, "we");
+        if (f) {
+            fchmod(fileno(f), 0600);
+            fwrite(buf, 1, os, f);
+            fprintf(f, "{\"tag\": \"tun-in\", \"protocol\": \"tun\", \"settings\": {\"name\": \"%s\", \"mtu\": %d}%s%s}",
+                    TUN_NAME, mtu, sniff ? ", \"sniffing\": " : "", sniff ? sniff : "");
+            fwrite(buf + oe, 1, (size_t)len - oe, f);
+            ok = fclose(f) == 0 && rename(tmp, TP_FALLBACK_CONFIG) == 0;
+            if (!ok) unlink(tmp);
+        }
+        free(sniff);
+    }
+    free(buf);
+    return ok;
+}
+
+/* The config every engine reader must use: the user's / session's config, or its TUN copy (see above). */
+const char *mv_config_path(char *buf, size_t cap)
+{
+    char src[300];
+    u_ov_path(src, sizeof src, CONFIG_NAME, DATADIR "/" CONFIG_NAME);
+    snprintf(buf, cap, "%s", src);
+    pthread_mutex_lock(&g_fb_mu);
+    bool on = g_fb_on;
+    pthread_mutex_unlock(&g_fb_mu);
+    if (!on || !tp_cfg_cached(src, NULL)) return buf;
+    file_id id;
+    if (!file_id_get(src, &id)) return buf;
+    pthread_mutex_lock(&g_fb_mu);
+    bool fresh = !strcmp(g_fb_src_path, src) && file_id_eq(&g_fb_src, &id) && u_exists(TP_FALLBACK_CONFIG);
+    if (!fresh) {
+        u_mkdir_p(RUN_DIR, 0700);
+        if (write_tun_fallback(src)) {
+            snprintf(g_fb_src_path, sizeof g_fb_src_path, "%s", src);
+            g_fb_src = id;
+            fresh = true;
+            log_msg("tproxy: TUN fallback config written (%s)", TP_FALLBACK_CONFIG);
+        } else log_msg("tproxy: cannot write the TUN fallback config, keeping TPROXY");
+    }
+    pthread_mutex_unlock(&g_fb_mu);
+    if (fresh) snprintf(buf, cap, "%s", TP_FALLBACK_CONFIG);
+    return buf;
+}
+
+bool tproxy_config_port(int *port_out)
+{
+    char path[300];
+    mv_config_path(path, sizeof path);
+    return tp_cfg_cached(path, port_out);
+}
 /* ============================================= local IPs & hotspot scan === */
 
 static bool sel_match(const char *sel, const char *name)
@@ -272,10 +442,9 @@ static bool iface_up(const char *name)
     return up;
 }
 
-static bool is_upstream_idx(unsigned idx)
+static bool is_upstream_idx(const nl_deftbl *dt, unsigned idx)
 {
-    return nl_table_has_default(AF_INET, ANDROID_TBL_BASE + idx) ||
-           nl_table_has_default(AF_INET6, ANDROID_TBL_BASE + idx);
+    return nl_deftbl_has(dt, ANDROID_TBL_BASE + idx);
 }
 
 static void mask_prefix(int fam, const uint8_t *addr, int plen, uint8_t *out)
@@ -294,7 +463,7 @@ static int cmp_str_v6(const void *a, const void *b) { return strcmp((const char 
 static int cmp_str_if(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
 
 static void dump_family_addrs(int fd, int fam, unsigned seq, const char *act_if,
-                              bool *hs_ok, bool *hs_checked, tp_dyn_t *d)
+                              bool *hs_ok, bool *hs_checked, tp_dyn_t *d, const nl_deftbl *dt)
 {
     struct { struct nlmsghdr n; struct ifaddrmsg a; } req;
     memset(&req, 0, sizeof req);
@@ -369,7 +538,7 @@ static void dump_family_addrs(int fd, int fam, unsigned seq, const char *act_if,
                                         !is_bypass_iface(ifn) &&
                                         is_tether_candidate(ifn, act_if) &&
                                         iface_up(ifn) &&
-                                        !is_upstream_idx(ifa->ifa_index);
+                                        !is_upstream_idx(dt, ifa->ifa_index);
             }
             if (!hs_ok[ifa->ifa_index]) continue;
             int plen = (int)ifa->ifa_prefixlen;
@@ -410,8 +579,10 @@ static void collect_dyn(tp_dyn_t *d)
         bool *hs_ok = calloc(1024, sizeof *hs_ok);
         bool *hs_checked = calloc(1024, sizeof *hs_checked);
         if (hs_ok && hs_checked) {
-            dump_family_addrs(fd, AF_INET, 1, act_if, hs_ok, hs_checked, d);
-            dump_family_addrs(fd, AF_INET6, 2, act_if, hs_ok, hs_checked, d);
+            nl_deftbl dt;
+            if (g_tp_tether) nl_deftbl_load(&dt); else memset(&dt, 0, sizeof dt);   /* one route dump per pass */
+            dump_family_addrs(fd, AF_INET, 1, act_if, hs_ok, hs_checked, d, &dt);
+            dump_family_addrs(fd, AF_INET6, 2, act_if, hs_ok, hs_checked, d, &dt);
         }
         free(hs_ok);
         free(hs_checked);
@@ -618,55 +789,74 @@ static void build_tproxy_mangle(ipt_tx *t, bool v6, int port, const tp_policy *p
     NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.gid_owner = true, .gid_lo = MV_XRAY_UID, .gid_hi = MV_XRAY_UID,
                                           .target = MVT_MARK, .set_mark = 0, .set_mask = PROXY_MARK)));
     NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.gid_owner = true, .gid_lo = MV_XRAY_UID, .gid_hi = MV_XRAY_UID, .target = MVT_RETURN)));
+    /* Fast path: a flow already classified "proxy" keeps PROXY_MARK in ONE bit of its connmark (masked
+     * save/restore, the rest of the connmark is never touched). Its later packets stop after 2 rules instead of
+     * walking the ~40-rule classifier. A ROM that rewrites the whole connmark only makes that flow be
+     * classified again: never a leak, never a break. */
+    bool cm = v6 ? g_tp_cm6 : g_tp_cm4;
+    if (cm) {
+        /* only when the packet has no PROXY_MARK yet: a socket that set it itself (the self-test) keeps it */
+        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.mark_match = true, .mark_inv = true, .mark_val = PROXY_MARK, .mark_mask = PROXY_MARK,
+                                              .target = MVT_CONNMARK, .cm_mode = MV_CM_RESTORE,
+                                              .cm_ctmask = PROXY_MARK, .cm_nfmask = PROXY_MARK)));
+        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.mark_match = true, .mark_val = PROXY_MARK, .mark_mask = PROXY_MARK,
+                                              .target = MVT_RETURN)));
+    }
+    ensure_clean_chain(t, TP_CLS_CHAIN);
+    NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.target = MVT_JUMP, .jump_chain = TP_CLS_CHAIN)));
+    if (cm)
+        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.mark_match = true, .mark_val = PROXY_MARK, .mark_mask = PROXY_MARK,
+                                              .target = MVT_CONNMARK, .cm_mode = MV_CM_SAVE,
+                                              .cm_ctmask = PROXY_MARK, .cm_nfmask = PROXY_MARK)));
     /* 2. Per-app exclusions (exclude.c). */
-    NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_EXCLUDE_APP")));
+    NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_EXCLUDE_APP")));
     /* 3. Interface exclusions & networkMode BEFORE DNS capture so non-proxied networks keep native DNS. */
-    NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.out_if = "lo", .target = MVT_RETURN)));
+    NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.out_if = "lo", .target = MVT_RETURN)));
     for (int i = 0; i < p->n_bypass; i++)
-        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.out_if = p->bypass[i], .target = MVT_RETURN)));
+        NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.out_if = p->bypass[i], .target = MVT_RETURN)));
     if (p->mode == 1) {
         for (int i = 0; i < p->n_mobile; i++)
-            NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.out_if = p->mobile[i], .target = MVT_RETURN)));
+            NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.out_if = p->mobile[i], .target = MVT_RETURN)));
     } else if (p->mode == 2) {
         ensure_clean_chain(t, TP_NET_CHAIN);
         for (int i = 0; i < p->n_mobile; i++)
             NOP(ipt_append(t, TP_NET_CHAIN, &SPEC(.out_if = p->mobile[i], .target = MVT_RETURN)));
         NOP(ipt_append(t, TP_NET_CHAIN, &SPEC(.target = MVT_ACCEPT)));
-        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.target = MVT_JUMP, .jump_chain = TP_NET_CHAIN)));
+        NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.target = MVT_JUMP, .jump_chain = TP_NET_CHAIN)));
     }
     /* 4. Radio/IMS, 464xlat clatd, tethering dnsmasq (when allowTether is off), and IPSec/VoWiFi. */
-    NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.owner = true, .uid_lo = AID_RADIO_UID, .uid_hi = AID_RADIO_UID, .target = MVT_RETURN)));
-    NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.owner = true, .uid_lo = AID_CLAT_UID, .uid_hi = AID_CLAT_UID, .target = MVT_RETURN)));
+    NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.owner = true, .uid_lo = AID_RADIO_UID, .uid_hi = AID_RADIO_UID, .target = MVT_RETURN)));
+    NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.owner = true, .uid_lo = AID_CLAT_UID, .uid_hi = AID_CLAT_UID, .target = MVT_RETURN)));
     if (!p->tether)
-        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.owner = true, .uid_lo = AID_TETHER_DNS, .uid_hi = AID_TETHER_DNS, .target = MVT_RETURN)));
-    NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.proto = IPPROTO_UDP, .dport_lo = 500, .target = MVT_RETURN)));
-    NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.proto = IPPROTO_UDP, .dport_lo = 4500, .target = MVT_RETURN)));
+        NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.owner = true, .uid_lo = AID_TETHER_DNS, .uid_hi = AID_TETHER_DNS, .target = MVT_RETURN)));
+    NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.proto = IPPROTO_UDP, .dport_lo = 500, .target = MVT_RETURN)));
+    NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.proto = IPPROTO_UDP, .dport_lo = 4500, .target = MVT_RETURN)));
     /* 5. Loopback, link-local, multicast and own-device IPs BEFORE :53 capture. */
     if (v6) {
-        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.dst = "::1/128", .target = MVT_RETURN)));
-        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.dst = "fe80::/10", .target = MVT_RETURN)));
-        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.dst = "ff00::/8", .target = MVT_RETURN)));
+        NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.dst = "::1/128", .target = MVT_RETURN)));
+        NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.dst = "fe80::/10", .target = MVT_RETURN)));
+        NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.dst = "ff00::/8", .target = MVT_RETURN)));
     } else {
-        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.dst = "127.0.0.0/8", .target = MVT_RETURN)));
-        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.dst = "224.0.0.0/4", .target = MVT_RETURN)));
-        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.dst = "255.255.255.255/32", .target = MVT_RETURN)));
+        NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.dst = "127.0.0.0/8", .target = MVT_RETURN)));
+        NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.dst = "224.0.0.0/4", .target = MVT_RETURN)));
+        NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.dst = "255.255.255.255/32", .target = MVT_RETURN)));
     }
-    NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.target = MVT_JUMP, .jump_chain = TP_LOCAL_CHAIN)));
+    NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.target = MVT_JUMP, .jump_chain = TP_LOCAL_CHAIN)));
     /* 6. DNS :53 capture (both v4 and v6, ahead of private LAN CIDR bypass). */
     static const int dprotos[2] = { IPPROTO_UDP, IPPROTO_TCP };
     for (int i = 0; i < 2; i++) {
-        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.proto = dprotos[i], .dport_lo = 53,
+        NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.proto = dprotos[i], .dport_lo = 53,
                                               .target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
-        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.proto = dprotos[i], .dport_lo = 53, .target = MVT_RETURN)));
+        NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.proto = dprotos[i], .dport_lo = 53, .target = MVT_RETURN)));
     }
     /* 7. General TCP/UDP marking (for IPv6, only when enableIPv6 is on; otherwise filter/OUTPUT rejects non-DNS IPv6). */
     if (!v6 || p->ipv6) {
         for (int i = 0; i < ns; i++) {
             if (v6 && !strcmp(skip[i], "::ffff:0:0/96")) continue;
-            NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.dst = skip[i], .target = MVT_RETURN)));
+            NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.dst = skip[i], .target = MVT_RETURN)));
         }
-        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.proto = IPPROTO_TCP, .target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
-        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.proto = IPPROTO_UDP, .target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
+        NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.proto = IPPROTO_TCP, .target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
+        NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.proto = IPPROTO_UDP, .target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
     }
 
     sync_out_head(t, 0, g_tp_web_port, g_tp_root_direct);
@@ -776,37 +966,85 @@ static void refresh_dynamic_locked(void)
     g_dyn = cur;
 }
 
-static void tp_monitor_main(int stop_fd)
+/* Driven by the shared netlink thread of iface.c (link / address / route changes, plus a ~1 min safety tick). */
+void tproxy_net_event(void)
 {
-    int nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE);
-    if (nl >= 0) {
-        struct sockaddr_nl sa = {
-            .nl_family = AF_NETLINK,
-            .nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR,
-        };
-        if (bind(nl, (struct sockaddr *)&sa, sizeof sa) < 0) { close(nl); nl = -1; }
-    }
-    for (;;) {
-        struct pollfd p[2] = { { stop_fd, POLLIN, 0 }, { nl, POLLIN, 0 } };
-        int pr = poll(p, nl >= 0 ? 2 : 1, 10000);
-        if (pr < 0 && errno != EINTR) break;
-        if (p[0].revents) break;
-        if (pr > 0 && nl >= 0 && (p[1].revents & POLLIN)) {
-            char b[8192];
-            while (recv(nl, b, sizeof b, MSG_DONTWAIT) > 0) {}
-            for (int i = 0; i < 15; i++) {
-                if (worker_wait(stop_fd, 250)) goto out;
-                struct pollfd q = { nl, POLLIN, 0 };
-                if (poll(&q, 1, 0) <= 0) break;
-                while (recv(nl, b, sizeof b, MSG_DONTWAIT) > 0) {}
-            }
+    pthread_mutex_lock(&g_tp_mu);
+    refresh_dynamic_locked();
+    pthread_mutex_unlock(&g_tp_mu);
+}
+
+/* ==================================================== self-test === */
+
+/* true once a TCP socket is LISTENing on `port` (any address, v4 or v6 table). */
+static bool tcp_listening(int port)
+{
+    static const char *files[2] = { "/proc/net/tcp", "/proc/net/tcp6" };
+    char want[8];
+    snprintf(want, sizeof want, ":%04X", port);
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(files[i], "re");
+        if (!f) continue;
+        char line[512], local[80], rem[80], st[8];
+        bool hit = false;
+        if (!fgets(line, sizeof line, f)) { fclose(f); continue; }        /* header */
+        while (fgets(line, sizeof line, f)) {
+            if (sscanf(line, "%*s %79s %79s %7s", local, rem, st) != 3) continue;
+            size_t l = strlen(local);
+            if (l > 5 && !strcmp(local + l - 5, want) && !strcmp(st, "0A")) { hit = true; break; }
         }
-        pthread_mutex_lock(&g_tp_mu);
-        refresh_dynamic_locked();
-        pthread_mutex_unlock(&g_tp_mu);
+        fclose(f);
+        if (hit) return true;
     }
-out:
-    if (nl >= 0) close(nl);
+    return false;
+}
+
+/* One TCP connect from the daemon, forced through the TPROXY path by putting PROXY_MARK on the socket itself
+ * (so networkMode / LAN / exclusion rules cannot send it direct). Xray accepts it locally, whatever happens
+ * upstream, so success proves the whole local path: OUTPUT mark -> table 100 -> lo -> TPROXY -> Xray, and the
+ * SYN-ACK back to the app (the tcp_fwmark_accept trap). The target is TEST-NET-1: Xray's geoip:private rule
+ * sends it direct, where it quietly goes nowhere. 0 = ok, -1 = failed. */
+static int tcp_probe_once(int timeout_ms)
+{
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    uint32_t mark = PROXY_MARK;
+    if (setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof mark) != 0) { close(fd); return -1; }
+    /* Bound to loopback: with no source the kernel would pick the destination itself for a `local` route, and
+     * Xray's SYN-ACK to that non-local address would leave through the real network instead of coming back. */
+    struct sockaddr_in lo = { .sin_family = AF_INET };
+    lo.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&lo, sizeof lo) != 0) { close(fd); return -1; }
+    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(9) };
+    inet_pton(AF_INET, "192.0.2.1", &sa.sin_addr);
+    int rc = connect(fd, (struct sockaddr *)&sa, sizeof sa);
+    if (rc != 0 && errno == EINPROGRESS) {
+        struct pollfd p = { fd, POLLOUT, 0 };
+        int pr;
+        do pr = poll(&p, 1, timeout_ms); while (pr < 0 && errno == EINTR);
+        int err = 0; socklen_t el = sizeof err;
+        rc = (pr > 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0) ? 0 : -1;
+    } else if (rc != 0) rc = -1;
+    close(fd);
+    return rc;
+}
+
+int tproxy_selftest(int port)
+{
+    int64_t t0 = u_mono_ms();
+    while (!tcp_listening(port)) {
+        if (u_mono_ms() - t0 > 4000) { log_msg("tproxy self-test: nothing listens on :%d", port); return -1; }
+        u_msleep(100);
+    }
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int64_t t1 = u_mono_ms();
+        if (tcp_probe_once(2500) == 0) {
+            log_msg("tproxy self-test: TCP reached Xray in %lld ms", (long long)(u_mono_ms() - t1));
+            return 0;
+        }
+    }
+    log_msg("tproxy self-test: a marked TCP connection never reached Xray");
+    return -1;
 }
 
 /* ==================================================== public lifecycle === */
@@ -829,6 +1067,8 @@ int tproxy_apply(int port, const tp_policy *p)
     loosen_rpf_for_tproxy();
 
     pthread_mutex_lock(&g_tp_mu);
+    g_tp_cm4 = ipt_probe_target(AF_INET, "CONNMARK", 1, 1) >= 0;
+    g_tp_cm6 = have6 && ipt_probe_target(AF_INET6, "CONNMARK", 1, 1) >= 0;
     g_tp_port = port;
     g_tp_ipv6 = p->ipv6;
     g_tp_tether = p->tether;
@@ -918,13 +1158,12 @@ int tproxy_apply(int port, const tp_policy *p)
 
     if (p->tether) tp_reply_sync(&g_dyn);
     g_tp_active = true;
-    log_msg("tproxy: applied on port %d (v4 rev%d, v6 %s, local v4=%d v6=%d, hotspot=%d)",
+    log_msg("tproxy: applied on port %d (v4 rev%d, v6 %s, local v4=%d v6=%d, hotspot=%d, connmark fast path v4=%d v6=%d)",
             port, rev4, dns6_ok ? (p->ipv6 ? "enabled" : "dns-only") : "off",
-            g_dyn.n4, g_dyn.n6, g_dyn.nhs);
+            g_dyn.n4, g_dyn.n6, g_dyn.nhs, g_tp_cm4, g_tp_cm6);
     pthread_mutex_unlock(&g_tp_mu);
 
-    if (worker_start(&g_tp_wk, "tproxy_monitor", tp_monitor_main) != 0)
-        log_msg("tproxy: address monitor thread did not start");
+    iface_monitor_ensure();                     /* address / hotspot changes arrive through it */
     return 0;
 }
 
@@ -968,7 +1207,6 @@ void tproxy_root_direct(bool on)
 
 void tproxy_clear(void)
 {
-    worker_stop(&g_tp_wk);   /* outside g_tp_mu: monitor thread takes g_tp_mu */
     pthread_mutex_lock(&g_tp_mu);
     bool was_active = g_tp_active;
     g_tp_active = false;
@@ -983,6 +1221,7 @@ void tproxy_clear(void)
         if (t) {
             drop_hook_chain(t, "PREROUTING", TP_PRE_CHAIN);
             drop_hook_chain(t, "OUTPUT", TP_OUT_CHAIN);
+            NOP(ipt_flush_chain(t, TP_CLS_CHAIN));   NOP(ipt_delete_chain(t, TP_CLS_CHAIN));
             NOP(ipt_flush_chain(t, TP_HS_CHAIN));    NOP(ipt_delete_chain(t, TP_HS_CHAIN));
             NOP(ipt_flush_chain(t, TP_NET_CHAIN));   NOP(ipt_delete_chain(t, TP_NET_CHAIN));
             NOP(ipt_flush_chain(t, TP_LOCAL_CHAIN)); NOP(ipt_delete_chain(t, TP_LOCAL_CHAIN));

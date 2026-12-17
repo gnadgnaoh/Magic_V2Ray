@@ -11,6 +11,7 @@
 typedef enum { MVT_ACCEPT = 1, MVT_DROP, MVT_RETURN, MVT_JUMP, MVT_MARK, MVT_REJECT,
                MVT_TCPMSS, MVT_DNAT, MVT_REDIRECT /* IPv4 nat only */,
                MVT_TPROXY /* mangle PREROUTING only (v4 + v6) */,
+               MVT_CONNMARK /* xt_CONNMARK rev 1 (masked set / save / restore) */,
                MVT_COUNT /* no target: counter-only rule, the packet keeps walking the chain */ } mv_target_t;
 enum { MVR_DEFAULT = 0, MVR_TCP_RESET, MVR_6_NO_ROUTE };
 
@@ -27,6 +28,7 @@ typedef struct ipt_spec {
     bool owner, owner_inv; uint32_t uid_lo, uid_hi;            /* -m owner --uid-owner lo[-hi] */
     bool gid_owner, gid_inv; uint32_t gid_lo, gid_hi;          /* -m owner --gid-owner lo[-hi] */
     bool sock_match, sock_transparent, sock_nowildcard;        /* -m socket [--transparent] [--nowildcard] */
+    bool connmark_match, connmark_inv; uint32_t connmark_val, connmark_mask;   /* -m connmark --mark v/m */
     const char *mac; bool mac_inv;       /* -m mac --mac-source aa:bb:cc:dd:ee:ff (PREROUTING / FORWARD / INPUT only) */
     bool quota_on; uint64_t quota;       /* -m quota --quota N: matches while bytes are left, then stops matching */
     bool icmp; uint8_t icmp_type;        /* -p icmp|ipv6-icmp --icmp(v6)-type N (needs proto) */
@@ -38,7 +40,10 @@ typedef struct ipt_spec {
     const char *dnat_to;                 /* MVT_DNAT, IPv4 address */
     const char *tproxy_ip;               /* MVT_TPROXY: --on-ip (NULL => 0.0.0.0 / ::) */
     uint16_t tproxy_port;                /* MVT_TPROXY: --on-port (host byte order, > 0) */
+    int cm_mode;                         /* MVT_CONNMARK: MV_CM_SET / MV_CM_SAVE / MV_CM_RESTORE */
+    uint32_t cm_ctmark, cm_ctmask, cm_nfmask;   /* MVT_CONNMARK masks (0 => 0xffffffff for ctmask/nfmask) */
 } ipt_spec;
+enum { MV_CM_SET = 0, MV_CM_SAVE = 1, MV_CM_RESTORE = 2 };
 
 #define IPT_SPEC(...) ((ipt_spec){ .dport_lo = -1, .dport_hi = -1, .sport_lo = -1, .sport_hi = -1, .tcp_flags_mask = -1, \
                                    .tcp_flags_cmp = -1, __VA_ARGS__ })

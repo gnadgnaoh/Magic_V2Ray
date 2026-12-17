@@ -5,6 +5,14 @@
 # the shebang ("/system/bin/sh^M: not found") and corrupts heredocs, so these
 # are pinned to LF regardless of the checkout platform.
 *.sh        text eol=lf
+*.c         text eol=lf
+*.h         text eol=lf
+*.cpp       text eol=lf
+*.go        text eol=lf
+*.py        text eol=lf
+*.md        text eol=lf
+*.json      text eol=lf
+*.pgo       binary
 *.js        text eol=lf
 *.html      text eol=lf
 *.css       text eol=lf

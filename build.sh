@@ -132,7 +132,15 @@ xray_src_hash() {
             -not -path '*/.git/*' -print0 | sort -z | xargs -0 sha256sum
         go version
         echo "ldflag=${PAGE_LDFLAG}"
+        echo "pgo=$(xray_pgo_file | xargs -r sha256sum | cut -d' ' -f1)"
     } | sha256sum | cut -d' ' -f1
+}
+
+# Optional Go PGO profile for xray (MV_XRAY_PGO=<file>, made by .github/scripts/gen-xray-pgo.sh). Absent or empty:
+# a normal build.
+xray_pgo_file() {
+    [[ -n "${MV_XRAY_PGO:-}" && -s "${MV_XRAY_PGO}" ]] && realpath "$MV_XRAY_PGO"
+    return 0
 }
 
 # Builds module/bin/<arch>/xray from core/xray-core, skipping the build if the cached
@@ -162,9 +170,12 @@ build_xray() {
     [[ -x "$cc" ]] || { echo "missing ${cc}" >&2; exit 1; }
     echo "==> building xray for ${arch} from core/xray-core (NDK: ${ndk})"
     mkdir -p "$dest"
+    local pgo; pgo=$(xray_pgo_file)
+    local pgoflag="-pgo=off"
+    [[ -n "$pgo" ]] && { pgoflag="-pgo=${pgo}"; echo "    with PGO profile ${pgo}"; }
     ( cd core/xray-core && \
       CGO_ENABLED=1 CC="$cc" GOOS=android GOARCH="$goarch" GOARM=7 GO386=softfloat \
-      go build -trimpath -buildvcs=false -ldflags "-s -w -buildid= -checklinkname=0 -extldflags=${PAGE_LDFLAG}" \
+      go build -trimpath -buildvcs=false "$pgoflag" -ldflags "-s -w -buildid= -checklinkname=0 -extldflags=${PAGE_LDFLAG}" \
           -o "${root}/${dest}/xray" ./main )
     chmod 0755 "${dest}/xray"
     echo -n "$hash" > "$vfile"

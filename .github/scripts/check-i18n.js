@@ -14,8 +14,22 @@
 // locally with a plain `node .github/scripts/check-i18n.js`.
 
 const fs = require('fs');
+const path = require('path');
 
-const i18n = eval('(function(){' + fs.readFileSync('app/src/main/assets/webroot/i18n.js', 'utf8') + '; return i18n;})()');
+// i18n.js holds English; every other language is webroot/i18n/<lang>.js (`i18n["xx"] = {...}`), loaded on demand
+// by the WebUI. Evaluate them all in one scope so every language is checked.
+const webroot = 'app/src/main/assets/webroot';
+const langDir = path.join(webroot, 'i18n');
+const langFiles = fs.existsSync(langDir) ? fs.readdirSync(langDir).filter(f => f.endsWith('.js')).sort() : [];
+const i18nSrc = fs.readFileSync(path.join(webroot, 'i18n.js'), 'utf8')
+    .replace(/\(function preloadLastLanguage\(\)[\s\S]*?\}\)\(\);/, '')   // touches document / localStorage
+    + '\n' + langFiles.map(f => fs.readFileSync(path.join(langDir, f), 'utf8')).join('\n');
+const i18n = eval('(function(){' + i18nSrc + '; return i18n;})()');
+{
+    const declared = eval('(function(){' + i18nSrc + '; return I18N_LANGS;})()');
+    const missingFiles = declared.filter(l => !(l in i18n));
+    if (missingFiles.length) { console.log('::error::I18N_LANGS lists languages without a file: ' + missingFiles.join(', ')); process.exit(1); }
+}
 const src = fs.readFileSync('app/src/main/assets/webroot/main.js', 'utf8') + fs.readFileSync('app/src/main/assets/webroot/appsettings.js', 'utf8') + fs.readFileSync('app/src/main/assets/webroot/updatecheck.js', 'utf8') + fs.readFileSync('app/src/main/assets/webroot/exportlogs.js', 'utf8') + fs.readFileSync('app/src/main/assets/webroot/settingsio.js', 'utf8') + fs.readFileSync('app/src/main/assets/webroot/geoassets.js', 'utf8') + fs.readFileSync('app/src/main/assets/webroot/external.js', 'utf8') + fs.readFileSync('app/src/main/assets/webroot/index.html', 'utf8');
 
 const used = new Set();

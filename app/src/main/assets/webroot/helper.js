@@ -2393,6 +2393,19 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
         }
     });
 
+    // First hop of every proxy outbound: `dialerProxy: "direct"` routes its connection through the freedom
+    // outbound only to borrow `domainStrategy: UseIP` + happy eyeballs, at the cost of an in-memory pipe and one
+    // more copy of every byte. The same two options set on the outbound's own sockopt give the same dial (the
+    // server's domain is still resolved by the purpose:"outbound" DNS servers) without the extra hop.
+    // WireGuard keeps the hop (it resolves its peers itself).
+    fullConfig.outbounds.forEach(o => {
+        const so = o && o.streamSettings && o.streamSettings.sockopt;
+        if (!so || so.dialerProxy !== "direct" || o.protocol === "wireguard" || o.protocol === "freedom") return;
+        delete so.dialerProxy;
+        if (so.domainStrategy === undefined) so.domainStrategy = "UseIP";
+        if (so.happyEyeballs === undefined) so.happyEyeballs = { ...FREEDOM_HAPPY_EYEBALLS };
+    });
+
     return JSON.stringify(fullConfig, null, 2);
 }
 

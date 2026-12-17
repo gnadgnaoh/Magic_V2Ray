@@ -277,6 +277,46 @@ bool nl_table_has_default(int family, uint32_t table)
     return found;
 }
 
+struct deftbl_q { int family; nl_deftbl *s; };
+
+static int deftbl_cb(struct nlmsghdr *h, void *arg)
+{
+    struct deftbl_q *Q = arg;
+    if (h->nlmsg_type != RTM_NEWROUTE) return 0;
+    struct rtmsg *r = NLMSG_DATA(h);
+    if (r->rtm_family != Q->family || r->rtm_dst_len != 0 || r->rtm_type != RTN_UNICAST) return 0;
+    struct rtattr *tb[RTA_MAX + 1];
+    parse_rta(tb, RTA_MAX, RTM_RTA(r), RTM_PAYLOAD(h));
+    if (!tb[RTA_OIF]) return 0;
+    uint32_t t = tb[RTA_TABLE] ? *(uint32_t *)RTA_DATA(tb[RTA_TABLE]) : r->rtm_table;
+    nl_deftbl *s = Q->s;
+    for (int i = 0; i < s->n; i++) if (s->t[i] == t) return 0;
+    if (s->n < NL_DEFTBL_MAX) s->t[s->n++] = t;
+    return 0;
+}
+
+void nl_deftbl_load(nl_deftbl *s)
+{
+    memset(s, 0, sizeof *s);
+    int ok = 0;
+    for (int f = 0; f < 2; f++) {
+        struct { struct nlmsghdr n; struct rtmsg r; } q;
+        struct deftbl_q Q = { f ? AF_INET6 : AF_INET, s };
+        memset(&q, 0, sizeof q);
+        q.n.nlmsg_len = NLMSG_LENGTH(sizeof q.r);
+        q.n.nlmsg_type = RTM_GETROUTE; q.r.rtm_family = (unsigned char)Q.family;
+        if (nl_dump(&q.n, deftbl_cb, &Q) == 0) ok++;
+    }
+    s->ok = ok > 0;
+}
+
+bool nl_deftbl_has(const nl_deftbl *s, uint32_t table)
+{
+    if (!s->ok) return false;
+    for (int i = 0; i < s->n; i++) if (s->t[i] == table) return true;
+    return false;
+}
+
 int nl_route_flush_table(int family, uint32_t table)
 {
     struct { struct nlmsghdr n; struct rtmsg r; } q;
@@ -713,7 +753,8 @@ int nl_monitor_open(void)
     if (fd < 0) return -errno;
     struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
     if (bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0) { int e = -errno; close(fd); return e; }
-    int groups[] = { RTNLGRP_IPV4_ROUTE, RTNLGRP_IPV4_RULE, RTNLGRP_IPV6_ROUTE, RTNLGRP_IPV6_RULE };
+    int groups[] = { RTNLGRP_IPV4_ROUTE, RTNLGRP_IPV4_RULE, RTNLGRP_IPV6_ROUTE, RTNLGRP_IPV6_RULE,
+                     RTNLGRP_LINK, RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV6_IFADDR };
     for (size_t i = 0; i < sizeof groups / sizeof *groups; i++)
         setsockopt(fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &groups[i], sizeof groups[i]);
     return fd;

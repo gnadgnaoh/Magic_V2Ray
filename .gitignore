@@ -21,3 +21,6 @@ MV2R_KEYSTORE.env
 /native/curl/.deps/
 /native/curl/.build/
 native/.build-busybox/
+
+# Go PGO profile generated in CI (.github/scripts/gen-xray-pgo.sh)
+.pgo/
