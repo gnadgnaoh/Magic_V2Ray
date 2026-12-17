@@ -250,67 +250,26 @@ jobs:
             module/bin/arm64-v8a/xhuskydg_helper.version
           key: bins-arm64-xray-${{ hashFiles('core/xray-core/**') }}-helper-${{ hashFiles('native/**') }}-build-${{ hashFiles('build.sh') }}
 
-      - name: Restore fallback keystore cache
-        id: ks-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.mv2r-keystore
-          key: mv2r-fallback-keystore-v1
-
       # Secret MV2R_KEYSTORE_ENV = the whole content of MV2R_KEYSTORE.env
       # (MV_KEYSTORE_BASE64, MV_KEYSTORE_PASSWORD, MV_KEY_ALIAS, MV_KEY_PASSWORD);
       # build.sh reads it and decodes the keystore itself. Falls back to the
-      # separate secrets when MV2R_KEYSTORE_ENV is not set, or auto-generates a
-      # cached release keystore on forks without signing secrets configured.
+      # old separate secrets when MV2R_KEYSTORE_ENV is not set.
       - name: Prepare keystore config
-        id: ks
         env:
           MV2R_KEYSTORE_ENV: ${{ secrets.MV2R_KEYSTORE_ENV }}
           MV_KEYSTORE_BASE64: ${{ secrets.MV_KEYSTORE_BASE64 }}
-          MV_KEYSTORE_PASSWORD: ${{ secrets.MV_KEYSTORE_PASSWORD }}
-          MV_KEY_ALIAS: ${{ secrets.MV_KEY_ALIAS }}
-          MV_KEY_PASSWORD: ${{ secrets.MV_KEY_PASSWORD }}
         run: |
           set -e
           if [ -n "$MV2R_KEYSTORE_ENV" ]; then
-            echo "==> Using MV2R_KEYSTORE_ENV secret"
             printf '%s\n' "$MV2R_KEYSTORE_ENV" > MV2R_KEYSTORE.env
             chmod 600 MV2R_KEYSTORE.env
-          elif [ -n "$MV_KEYSTORE_BASE64" ] && [ -n "$MV_KEYSTORE_PASSWORD" ] && [ -n "$MV_KEY_ALIAS" ]; then
-            echo "==> Using MV_KEYSTORE_BASE64 secret"
-            {
-              printf 'MV_KEYSTORE_BASE64=%s\n' "$MV_KEYSTORE_BASE64"
-              printf 'MV_KEYSTORE_PASSWORD=%s\n' "$MV_KEYSTORE_PASSWORD"
-              printf 'MV_KEY_ALIAS=%s\n' "$MV_KEY_ALIAS"
-              printf 'MV_KEY_PASSWORD=%s\n' "${MV_KEY_PASSWORD:-$MV_KEYSTORE_PASSWORD}"
-            } > MV2R_KEYSTORE.env
-            chmod 600 MV2R_KEYSTORE.env
+          elif [ -n "$MV_KEYSTORE_BASE64" ]; then
+            echo "$MV_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "MV_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
           else
-            echo "==> No keystore secrets set; using persistent fallback release keystore"
-            mkdir -p "$HOME/.mv2r-keystore"
-            ks_file="$HOME/.mv2r-keystore/release.jks"
-            if [ ! -f "$ks_file" ]; then
-              keytool -genkeypair -keystore "$ks_file" -storetype PKCS12 \
-                -alias magicv2ray -keyalg RSA -keysize 2048 -validity 10000 \
-                -storepass magicv2ray -keypass magicv2ray \
-                -dname "CN=Magic V2Ray, OU=Dev, O=MagicV2Ray, L=VN, ST=VN, C=VN"
-              echo "generated=true" >> "$GITHUB_OUTPUT"
-            fi
-            {
-              printf 'MV_KEYSTORE_BASE64=%s\n' "$(base64 -w0 < "$ks_file")"
-              printf 'MV_KEYSTORE_PASSWORD=magicv2ray\n'
-              printf 'MV_KEY_ALIAS=magicv2ray\n'
-              printf 'MV_KEY_PASSWORD=magicv2ray\n'
-            } > MV2R_KEYSTORE.env
-            chmod 600 MV2R_KEYSTORE.env
+            echo "::error::neither secret MV2R_KEYSTORE_ENV nor MV_KEYSTORE_BASE64 is set"
+            exit 1
           fi
-
-      - name: Save fallback keystore cache
-        if: steps.ks.outputs.generated == 'true' && steps.ks-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.mv2r-keystore
-          key: mv2r-fallback-keystore-v1
 
       # APKs only (build.sh checks each one doubles as a flashable module zip).
       - name: NDK revision
@@ -329,6 +288,9 @@ jobs:
       - name: Run release packager (arm64-v8a only)
         env:
           MV_ABIS: arm64-v8a
+          MV_KEYSTORE_PASSWORD: ${{ secrets.MV_KEYSTORE_PASSWORD }}
+          MV_KEY_ALIAS: ${{ secrets.MV_KEY_ALIAS }}
+          MV_KEY_PASSWORD: ${{ secrets.MV_KEY_PASSWORD }}
         run: |
           chmod +x build.sh
           ./build.sh
@@ -358,8 +320,8 @@ jobs:
       runs-on: ubuntu-latest
       needs: [build]
       if: |
-        github.ref == 'refs/heads/main' &&
-        contains(github.event.head_commit.message, '[release]')
+        (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]')) ||
+        (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/alpha')
       permissions:
         contents: write
       steps:
@@ -402,13 +364,14 @@ jobs:
             GH_TOKEN: ${{ github.token }}
           run: gh release edit "${{ steps.ver.outputs.tag }}" --draft=false
 
-  # Alpha builds: every push to `alpha` force-pushes one fresh orphan commit to
-  # the `alpha-build` branch holding the arm64-v8a APK, update.json, changelog.md and README.md.
+  # Alpha builds: every push to `alpha` (or manual workflow_dispatch on `alpha`)
+  # updates the `alpha-build` branch AND publishes/updates the GitHub Release
+  # with the signed arm64-v8a APK.
   release_alpha:
-      name: Publish Alpha Build (alpha-build branch)
+      name: Publish Alpha Build & Release
       runs-on: ubuntu-latest
       needs: [build]
-      if: github.ref == 'refs/heads/alpha'
+      if: github.ref == 'refs/heads/alpha' && github.event_name != 'pull_request'
       permissions:
         contents: write
       concurrency:
@@ -426,12 +389,14 @@ jobs:
             pattern: magic_v2ray-*
             merge-multiple: true
 
-        - name: Rename APK to fixed alpha name
+        - name: Stage APK for alpha-build and GitHub Release
           run: |
             set -e
             src=$(ls dist/*-arm64-v8a.apk 2>/dev/null | head -n1 || true)
             [ -n "$src" ] || { echo "::error::no arm64-v8a APK in dist/"; exit 1; }
-            mv -f "$src" "dist/magic_v2ray-alpha-arm64-v8a.apk"
+            if [ "$src" != "dist/magic_v2ray-alpha-arm64-v8a.apk" ]; then
+              cp -f "$src" "dist/magic_v2ray-alpha-arm64-v8a.apk"
+            fi
             ls -la dist
 
         - name: Build release notes from main..alpha
@@ -488,6 +453,26 @@ jobs:
             git add -A
             git commit -q -m "alpha build ${GITHUB_SHA::8}"
             git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/alpha-build
+
+        - name: Publish GitHub Release (alpha)
+          env:
+            GH_TOKEN: ${{ github.token }}
+          run: |
+            set -e
+            apk=$(ls dist/magic_v2ray-x-alpha-build-*-arm64-v8a.apk 2>/dev/null | head -n1 || echo "dist/magic_v2ray-alpha-arm64-v8a.apk")
+            rel_tag="alpha"
+            if gh release view "$rel_tag" >/dev/null 2>&1; then
+              gh release delete "$rel_tag" --cleanup-tag --yes || true
+            fi
+            git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" ":refs/tags/${rel_tag}" 2>/dev/null || true
+            if gh release view "$rel_tag" >/dev/null 2>&1; then
+              rel_tag="alpha-${GITHUB_SHA::8}"
+            fi
+            gh release create "$rel_tag" "$apk" \
+              --target "${GITHUB_SHA}" \
+              --title "Magic V2Ray Alpha (${GITHUB_SHA::8})" \
+              --notes-file dist/changelog.md \
+              --latest
 
   update_json:
     name: Publish update.json
