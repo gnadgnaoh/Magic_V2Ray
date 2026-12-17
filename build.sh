@@ -600,7 +600,7 @@ verify_flashable() {
         *armeabi-v7a*) abis="armeabi-v7a" ;;
         *x86_64*)      abis="x86_64" ;;
         *-x86.apk)     abis="x86" ;;
-        *)             abis="arm64-v8a armeabi-v7a x86_64 x86" ;;
+        *)             abis="${MV_ABIS}" ;;
     esac
     for abi in $abis; do
         for lib in libxray.so libxhuskydg_helper.so libbusybox.so libbpf2socks.so; do
@@ -616,10 +616,12 @@ verify_flashable() {
 
 build_apk() {
     local a f name
-    for a in arm64-v8a armeabi-v7a x86_64 x86; do
+    rm -rf app/src/main/jniLibs
+    export MV_ABIS
+    for a in $MV_ABIS; do
         build_xray "$a"; build_helper "$a"; build_bpf2socks "$a"; build_busybox "$a"; stage_jnilibs "$a"
     done
-    echo "==> ${GRADLE_CMD} assembleRelease"
+    echo "==> ${GRADLE_CMD} assembleRelease (ABIs: ${MV_ABIS})"
     rm -f app/build/outputs/apk/release/*.apk
     "$GRADLE_CMD" --no-daemon assembleRelease
     for f in app/build/outputs/apk/release/*.apk; do
@@ -635,6 +637,9 @@ FORCE_UPDATE_XRAY=0
 FORCE_UPDATE_HELPER=0
 FORCE_UPDATE_BUSYBOX=0
 PREPARE=0
+# Space/comma-separated ABI list to build (e.g. MV_ABIS="arm64-v8a").
+MV_ABIS="${MV_ABIS:-arm64-v8a armeabi-v7a x86_64 x86}"
+MV_ABIS="${MV_ABIS//,/ }"
 # xtables lock file netd uses (compiled into the service daemon); differs per ROM.
 MV_XTABLES_LOCK="${MV_XTABLES_LOCK:-/system/etc/xtables.lock}"
 # BoringSSL release (vvb2060 prefab AAR on Maven Central) linked into the curl applet.

@@ -10,6 +10,8 @@ def modProp = { String key ->
 }
 
 def genRes = layout.buildDirectory.dir("generated/module-res").get().asFile
+def mvAbis = (System.getenv('MV_ABIS') ?: 'arm64-v8a armeabi-v7a x86_64 x86')
+        .trim().split(/[\s,]+/).findAll { it } as String[]
 
 android {
     namespace 'com.huskydg.magicv2ray'
@@ -42,8 +44,8 @@ android {
         abi {
             enable true
             reset()
-            include 'arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86'
-            universalApk true
+            include(*mvAbis)
+            universalApk mvAbis.length > 1
         }
     }
 
@@ -128,7 +130,7 @@ tasks.register('stageModuleAssets', Sync) {
 tasks.register('checkNativeLibs') {
     doFirst {
         def missing = []
-        ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86'].each { abi ->
+        mvAbis.each { abi ->
             ['libxray.so', 'libxhuskydg_helper.so', 'libbusybox.so', 'libbpf2socks.so'].each { lib ->
                 if (!file("src/main/jniLibs/$abi/$lib").isFile()) missing << "$abi/$lib"
             }

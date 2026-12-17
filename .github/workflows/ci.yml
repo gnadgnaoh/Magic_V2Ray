@@ -184,7 +184,7 @@ jobs:
             || { echo "::error::updateJson must use https"; exit 1; }
 
   build:
-    name: Build & Upload APKs
+    name: Build & Upload APK (arm64-v8a)
     runs-on: ubuntu-latest
     needs: [shell, native, webui, python-tests, manifest]
     steps:
@@ -244,32 +244,73 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            module/bin/*/xray
-            module/bin/*/xray.version
-            module/bin/*/xhuskydg_helper
-            module/bin/*/xhuskydg_helper.version
-          key: bins-xray-${{ hashFiles('core/xray-core/**') }}-helper-${{ hashFiles('native/**') }}-build-${{ hashFiles('build.sh') }}
+            module/bin/arm64-v8a/xray
+            module/bin/arm64-v8a/xray.version
+            module/bin/arm64-v8a/xhuskydg_helper
+            module/bin/arm64-v8a/xhuskydg_helper.version
+          key: bins-arm64-xray-${{ hashFiles('core/xray-core/**') }}-helper-${{ hashFiles('native/**') }}-build-${{ hashFiles('build.sh') }}
+
+      - name: Restore fallback keystore cache
+        id: ks-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.mv2r-keystore
+          key: mv2r-fallback-keystore-v1
 
       # Secret MV2R_KEYSTORE_ENV = the whole content of MV2R_KEYSTORE.env
       # (MV_KEYSTORE_BASE64, MV_KEYSTORE_PASSWORD, MV_KEY_ALIAS, MV_KEY_PASSWORD);
       # build.sh reads it and decodes the keystore itself. Falls back to the
-      # old separate secrets when MV2R_KEYSTORE_ENV is not set.
+      # separate secrets when MV2R_KEYSTORE_ENV is not set, or auto-generates a
+      # cached release keystore on forks without signing secrets configured.
       - name: Prepare keystore config
+        id: ks
         env:
           MV2R_KEYSTORE_ENV: ${{ secrets.MV2R_KEYSTORE_ENV }}
           MV_KEYSTORE_BASE64: ${{ secrets.MV_KEYSTORE_BASE64 }}
+          MV_KEYSTORE_PASSWORD: ${{ secrets.MV_KEYSTORE_PASSWORD }}
+          MV_KEY_ALIAS: ${{ secrets.MV_KEY_ALIAS }}
+          MV_KEY_PASSWORD: ${{ secrets.MV_KEY_PASSWORD }}
         run: |
           set -e
           if [ -n "$MV2R_KEYSTORE_ENV" ]; then
+            echo "==> Using MV2R_KEYSTORE_ENV secret"
             printf '%s\n' "$MV2R_KEYSTORE_ENV" > MV2R_KEYSTORE.env
             chmod 600 MV2R_KEYSTORE.env
-          elif [ -n "$MV_KEYSTORE_BASE64" ]; then
-            echo "$MV_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
-            echo "MV_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          elif [ -n "$MV_KEYSTORE_BASE64" ] && [ -n "$MV_KEYSTORE_PASSWORD" ] && [ -n "$MV_KEY_ALIAS" ]; then
+            echo "==> Using MV_KEYSTORE_BASE64 secret"
+            {
+              printf 'MV_KEYSTORE_BASE64=%s\n' "$MV_KEYSTORE_BASE64"
+              printf 'MV_KEYSTORE_PASSWORD=%s\n' "$MV_KEYSTORE_PASSWORD"
+              printf 'MV_KEY_ALIAS=%s\n' "$MV_KEY_ALIAS"
+              printf 'MV_KEY_PASSWORD=%s\n' "${MV_KEY_PASSWORD:-$MV_KEYSTORE_PASSWORD}"
+            } > MV2R_KEYSTORE.env
+            chmod 600 MV2R_KEYSTORE.env
           else
-            echo "::error::neither secret MV2R_KEYSTORE_ENV nor MV_KEYSTORE_BASE64 is set"
-            exit 1
+            echo "==> No keystore secrets set; using persistent fallback release keystore"
+            mkdir -p "$HOME/.mv2r-keystore"
+            ks_file="$HOME/.mv2r-keystore/release.jks"
+            if [ ! -f "$ks_file" ]; then
+              keytool -genkeypair -keystore "$ks_file" -storetype PKCS12 \
+                -alias magicv2ray -keyalg RSA -keysize 2048 -validity 10000 \
+                -storepass magicv2ray -keypass magicv2ray \
+                -dname "CN=Magic V2Ray, OU=Dev, O=MagicV2Ray, L=VN, ST=VN, C=VN"
+              echo "generated=true" >> "$GITHUB_OUTPUT"
+            fi
+            {
+              printf 'MV_KEYSTORE_BASE64=%s\n' "$(base64 -w0 < "$ks_file")"
+              printf 'MV_KEYSTORE_PASSWORD=magicv2ray\n'
+              printf 'MV_KEY_ALIAS=magicv2ray\n'
+              printf 'MV_KEY_PASSWORD=magicv2ray\n'
+            } > MV2R_KEYSTORE.env
+            chmod 600 MV2R_KEYSTORE.env
           fi
+
+      - name: Save fallback keystore cache
+        if: steps.ks.outputs.generated == 'true' && steps.ks-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.mv2r-keystore
+          key: mv2r-fallback-keystore-v1
 
       # APKs only (build.sh checks each one doubles as a flashable module zip).
       - name: NDK revision
@@ -281,27 +322,24 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: |
-            module/bin/*/busybox
-            module/bin/*/busybox.version
-          key: busybox-${{ steps.ndk.outputs.rev }}-${{ hashFiles('native/busybox/**', 'native/busybox-jni/**') }}
+            module/bin/arm64-v8a/busybox
+            module/bin/arm64-v8a/busybox.version
+          key: busybox-arm64-${{ steps.ndk.outputs.rev }}-${{ hashFiles('native/busybox/**', 'native/busybox-jni/**') }}
 
-      - name: Run release packager
+      - name: Run release packager (arm64-v8a only)
         env:
-          MV_KEYSTORE_PASSWORD: ${{ secrets.MV_KEYSTORE_PASSWORD }}
-          MV_KEY_ALIAS: ${{ secrets.MV_KEY_ALIAS }}
-          MV_KEY_PASSWORD: ${{ secrets.MV_KEY_PASSWORD }}
+          MV_ABIS: arm64-v8a
         run: |
           chmod +x build.sh
           ./build.sh
 
-      # Saved even if a later step (e.g. Gradle) failed; x86 is built last, so all four ABIs are there.
       - name: Save busybox cache
-        if: always() && steps.bb-cache.outputs.cache-hit != 'true' && hashFiles('module/bin/x86/busybox.version') != ''
+        if: always() && steps.bb-cache.outputs.cache-hit != 'true' && hashFiles('module/bin/arm64-v8a/busybox.version') != ''
         uses: actions/cache/save@v4
         with:
           path: |
-            module/bin/*/busybox
-            module/bin/*/busybox.version
+            module/bin/arm64-v8a/busybox
+            module/bin/arm64-v8a/busybox.version
           key: ${{ steps.bb-cache.outputs.cache-primary-key }}
 
       - name: Remove keystore
@@ -315,93 +353,10 @@ jobs:
           path: dist/*-arm64-v8a.apk
           if-no-files-found: error
 
-      - name: Upload x86_64 artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: magic_v2ray-x86_64
-          path: dist/*-x86_64.apk
-          if-no-files-found: error
-
-      - name: Upload armeabi-v7a artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: magic_v2ray-armeabi-v7a
-          path: dist/*-armeabi-v7a.apk
-          if-no-files-found: error
-
-      - name: Upload x86 artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: magic_v2ray-x86
-          path: dist/*-x86.apk
-          if-no-files-found: error
-
-      - name: Upload universal artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: magic_v2ray-universal
-          path: dist/*-universal.apk
-          if-no-files-found: error
-
-  # Experimental desktop client (desktop/): Windows installer built with Go + NSIS.
-  # Only core/xray-core is needed, so the Android submodules are not fetched.
-  windows:
-    name: Build Windows installer (.exe)
-    runs-on: ubuntu-latest
-    needs: [webui]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Fetch xray-core submodule only
-        run: git submodule update --init --depth 1 core/xray-core
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: core/xray-core/go.mod
-          cache-dependency-path: |
-            core/xray-core/go.sum
-            desktop/go.sum
-
-      - name: Install NSIS
-        run: sudo apt-get update && sudo apt-get install -y nsis
-
-      - name: Desktop unit tests
-        run: cd desktop && go vet ./... && go test ./...
-
-      # wintun.dll is not in this repo; take it from the official Xray release
-      # (same file Xray-windows-64.zip ships) and pin its SHA-256.
-      - name: Fetch wintun.dll
-        run: |
-          set -e
-          mkdir -p desktop/dist/windows-amd64 "$RUNNER_TEMP/xw"
-          curl -fsSL -o "$RUNNER_TEMP/xw/x.zip" \
-            https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip
-          echo "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d  $RUNNER_TEMP/xw/x.zip" | sha256sum -c -
-          unzip -o -j "$RUNNER_TEMP/xw/x.zip" wintun.dll -d desktop/dist/windows-amd64
-          echo "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce  desktop/dist/windows-amd64/wintun.dll" | sha256sum -c -
-
-      - name: Build installer
-        run: |
-          set -e
-          ver=$(sed -n 's/^version=//p' module/module.prop | head -n 1 | tr -d '\r')
-          if [ "$GITHUB_REF" = "refs/heads/alpha" ]; then ver="x-alpha-build-${GITHUB_SHA::8}"; fi
-          file_ver=$(printf '%s' "$ver" | tr ' /&' '_')
-          MV_VERSION="$ver" sh desktop/build.sh windows
-          mkdir -p dist
-          cp desktop/dist/MagicV2Ray-Setup.exe "dist/magic_v2ray-${file_ver}-windows-x64-setup.exe"
-          ls -la dist
-
-      - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: magic_v2ray-windows
-          path: dist/*-windows-x64-setup.exe
-          if-no-files-found: error
-
   release:
       name: Publish Release
       runs-on: ubuntu-latest
-      needs: [build, windows]
+      needs: [build]
       if: |
         github.ref == 'refs/heads/main' &&
         contains(github.event.head_commit.message, '[release]')
@@ -410,7 +365,7 @@ jobs:
       steps:
         - uses: actions/checkout@v4
 
-        - name: Download all APKs
+        - name: Download arm64-v8a APK
           uses: actions/download-artifact@v4
           with:
             path: dist
@@ -422,7 +377,6 @@ jobs:
           run: |
             set -e
             version_line=$(grep -E '^version=' module/module.prop | cut -d= -f2-)
-            # "v2.2-alpha" -> tag "v2.2-alpha"
             tag=$(echo "$version_line" | sed -E 's/^([^ ]+).*/\1/')
             if [ -z "$tag" ]; then
               echo "::error::could not parse tag from module.prop version= line"
@@ -431,27 +385,6 @@ jobs:
             echo "tag=$tag" >> "$GITHUB_OUTPUT"
             echo "release_name=$version_line" >> "$GITHUB_OUTPUT"
 
-        # modules.kernelsu.org lists exactly ONE .zip per release: a tiny installer
-        # stub (module.prop + action.sh) that downloads the APK built above. Its
-        # action.sh pins the SHA-256 of these exact APKs. No other .zip may be
-        # attached to the release.
-        - name: Build installer stub
-          id: stub
-          run: bash stub/build-stub.sh dist
-
-        # Same validator the catalog uses, before anything is published (a
-        # published immutable release burns its versionCode). Needs module.yaml.
-        - name: Precheck stub with KernelSU Modules validator
-          uses: KernelSU-Modules/tools/actions/module-release@424471eacf6c0bd00e8e3708980f6b1882b5bf33
-          with:
-            zip: ${{ steps.stub.outputs.zip }}
-            dry-run: true
-            tag: ${{ steps.ver.outputs.tag }}
-            asset-pattern: "magic_v2ray-*.zip"
-
-        # Created as a DRAFT with every asset attached, then published below:
-        # an immutable release locks its assets the moment it is published, so
-        # uploading after publishing does not work.
         - name: Create GitHub Release (draft)
           uses: softprops/action-gh-release@v2
           with:
@@ -462,72 +395,61 @@ jobs:
             draft: true
             fail_on_unmatched_files: true
             files: |
-              dist/*.apk
-              dist/*-stub.zip
-              dist/*-windows-x64-setup.exe
+              dist/*-arm64-v8a.apk
 
         - name: Publish release
           env:
             GH_TOKEN: ${{ github.token }}
           run: gh release edit "${{ steps.ver.outputs.tag }}" --draft=false
 
-  # Alpha builds are no longer GitHub releases: every push to `alpha` force-pushes
-  # one fresh orphan commit to the `alpha-build` branch holding the three APKs with
-  # fixed names, update.json, changelog.md and README.md. The app and module.prop read them via
-  # https://raw.githubusercontent.com/<repo>/refs/heads/alpha-build/<file>.
-  # An orphan commit each time keeps the repository from growing with old APKs.
+  # Alpha builds: every push to `alpha` force-pushes one fresh orphan commit to
+  # the `alpha-build` branch holding the arm64-v8a APK, update.json, changelog.md and README.md.
   release_alpha:
       name: Publish Alpha Build (alpha-build branch)
       runs-on: ubuntu-latest
-      needs: [build, windows]
+      needs: [build]
       if: github.ref == 'refs/heads/alpha'
       permissions:
         contents: write
-      # One writer at a time: the branch is force-pushed.
       concurrency:
         group: alpha-build
         cancel-in-progress: false
       steps:
         - uses: actions/checkout@v4
           with:
-            # Full history (all branches) needed for `git log main...alpha`
-            # below - a shallow clone wouldn't contain main's commits.
             fetch-depth: 0
 
-        - name: Download all APKs
+        - name: Download arm64-v8a APK
           uses: actions/download-artifact@v4
           with:
             path: dist
             pattern: magic_v2ray-*
             merge-multiple: true
 
-        # build.sh names APKs <id>-<version>-<abi>.apk; the alpha channel uses
-        # fixed names so the URLs in update.json never change.
-        - name: Rename APKs to fixed alpha names
+        - name: Rename APK to fixed alpha name
           run: |
             set -e
-            for abi in universal arm64-v8a armeabi-v7a x86_64 x86; do
-              src=$(ls dist/*-"$abi".apk 2>/dev/null | head -n1 || true)
-              [ -n "$src" ] || { echo "::error::no $abi APK in dist/"; exit 1; }
-              mv -f "$src" "dist/magic_v2ray-alpha-$abi.apk"
-            done
+            src=$(ls dist/*-arm64-v8a.apk 2>/dev/null | head -n1 || true)
+            [ -n "$src" ] || { echo "::error::no arm64-v8a APK in dist/"; exit 1; }
+            mv -f "$src" "dist/magic_v2ray-alpha-arm64-v8a.apk"
             ls -la dist
 
         - name: Build release notes from main..alpha
           run: |
             set -e
-            git fetch origin main --quiet
-            commits=$(git log --pretty=format:'- %s (%h)' "origin/main..${GITHUB_SHA}")
+            git fetch origin main --quiet || true
+            if git rev-parse --verify origin/main >/dev/null 2>&1; then
+              commits=$(git log --pretty=format:'- %s (%h)' "origin/main..${GITHUB_SHA}")
+            else
+              commits=$(git log -n 10 --pretty=format:'- %s (%h)' "${GITHUB_SHA}")
+            fi
             if [ -z "$commits" ]; then
               notes="This version is same as release one!"
             else
-              notes=$(printf 'Changes on `alpha` since it diverged from `main`:\n\n%s' "$commits")
+              notes=$(printf 'Changes on `alpha`:\n\n%s' "$commits")
             fi
-            # The alpha commits, then the release notes of CHANGELOG.md below them.
             { printf '%s\n\n---\n\n' "$notes"; cat CHANGELOG.md; } > dist/changelog.md
 
-        # Same versionCode can span many alpha builds, so the app also compares
-        # "version" (x-alpha-build-<sha8>).
         - name: Generate update.json
           run: |
             set -e
@@ -537,14 +459,10 @@ jobs:
             base="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/alpha-build"
             jq -n \
               --arg version "$ver" --argjson code "$code" \
-              --arg zip "$base/magic_v2ray-alpha-universal.apk" \
               --arg a64 "$base/magic_v2ray-alpha-arm64-v8a.apk" \
-              --arg x64 "$base/magic_v2ray-alpha-x86_64.apk" \
-              --arg a32 "$base/magic_v2ray-alpha-armeabi-v7a.apk" \
-              --arg x32 "$base/magic_v2ray-alpha-x86.apk" \
               --arg cl "$base/changelog.md" \
-              '{version:$version, versionCode:$code, zipUrl:$zip,
-                arch:{"arm64-v8a":$a64, "armeabi-v7a":$a32, "x86_64":$x64, "x86":$x32}, changelog:$cl}' > dist/update.json
+              '{version:$version, versionCode:$code, zipUrl:$a64,
+                arch:{"arm64-v8a":$a64}, changelog:$cl}' > dist/update.json
             cat dist/update.json
 
         - name: Push to alpha-build branch
@@ -554,21 +472,14 @@ jobs:
             set -e
             pub="$RUNNER_TEMP/alpha-build"
             rm -rf "$pub" && mkdir -p "$pub"
-            cp dist/magic_v2ray-alpha-*.apk dist/update.json dist/changelog.md "$pub/"
-            cp dist/*-windows-x64-setup.exe "$pub/magic_v2ray-alpha-windows-x64-setup.exe"
-            # Front page of the branch: download links, then the same changelog the app shows.
+            cp dist/magic_v2ray-alpha-arm64-v8a.apk dist/update.json dist/changelog.md "$pub/"
             repo="https://github.com/${GITHUB_REPOSITORY}"
             {
               printf '# Magic V2Ray Alpha (%s)\n\n' "${GITHUB_SHA::8}"
-              printf -- '- Alpha APK: [universal](magic_v2ray-alpha-universal.apk)'
-              for abi in arm64-v8a armeabi-v7a x86_64 x86; do
-                printf ' | [%s](magic_v2ray-alpha-%s.apk)' "$abi" "$abi"
-              done
-              printf '\n- Windows: [installer](magic_v2ray-alpha-windows-x64-setup.exe)\n'
+              printf -- '- Alpha APK (arm64-v8a): [magic_v2ray-alpha-arm64-v8a.apk](magic_v2ray-alpha-arm64-v8a.apk)\n'
               printf -- '- Stable release: [GitHub Releases](%s/releases)\n\n' "$repo"
               cat dist/changelog.md
             } > "$pub/README.md"
-            # APKs are binary: never let git touch line endings.
             printf '* -text\n' > "$pub/.gitattributes"
             cd "$pub"
             git init -q -b alpha-build
@@ -578,10 +489,6 @@ jobs:
             git commit -q -m "alpha build ${GITHUB_SHA::8}"
             git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/alpha-build
 
-  # After a stable release is published, write its update.json to the root of the
-  # default branch of another repository (secret UPDATE_JSON_REPO = "owner/repo").
-  # ACCESS_TOKEN needs write access to that repository's contents. Skipped unless
-  # both secrets are set. A separate job so it can be re-run without re-releasing.
   update_json:
     name: Publish update.json
     runs-on: ubuntu-latest
@@ -593,7 +500,6 @@ jobs:
       UPDATE_JSON_REPO: ${{ secrets.UPDATE_JSON_REPO }}
       ACCESS_TOKEN: ${{ secrets.ACCESS_TOKEN }}
     steps:
-      # The secrets context is not available in `if:`, so test them here.
       - name: Check secrets
         id: cfg
         run: |
@@ -613,18 +519,16 @@ jobs:
           version_line=$(sed -n 's/^version=//p' module/module.prop | head -n 1 | tr -d '\r')
           code=$(sed -n 's/^versionCode=//p' module/module.prop | head -n 1 | tr -d '[:space:]')
           tag=${version_line%% *}
-          # Same transformation build.sh applies when naming the APKs.
           file_ver=$(printf '%s' "$version_line" | tr ' /&' '_')
           [ -n "$tag" ] && [ -n "$code" ] || { echo "::error::version/versionCode missing in module.prop"; exit 1; }
 
           base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/magic_v2ray-${file_ver}"
           jq -n --indent 4 \
-            --arg version "$tag" --argjson code "$code" --arg base "$base" \
+            --arg version "$tag" --argjson code "$code" --arg a64 "${base}-arm64-v8a.apk" \
             --arg cl "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/tags/${tag}/CHANGELOG.md" \
             '{version: $version, versionCode: $code,
-              zipUrl: "\($base)-universal.apk",
-              arch: (["armeabi-v7a", "arm64-v8a", "x86", "x86_64"]
-                     | map({key: ., value: "\($base)-\(.).apk"}) | from_entries),
+              zipUrl: $a64,
+              arch: {"arm64-v8a": $a64},
               changelog: $cl}' > "$RUNNER_TEMP/update.json"
           cat "$RUNNER_TEMP/update.json"
 
