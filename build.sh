@@ -307,17 +307,32 @@ build_helper() {
     echo "    built ${dest}/xhuskydg_helper ($(du -h "${dest}/xhuskydg_helper" | cut -f1))"
 }
 
-# bpf2socks (native/bpf2socks): the eBPF-to-SOCKS bridge of the root bpf2socks mode. Its own
-# Makefile tracks dependencies, including the BPF object it embeds.
+bpf2socks_src_hash() {
+    {
+        find native/bpf2socks -type f \( -name '*.c' -o -name '*.h' -o -name 'Makefile' \) \
+            -not -path '*/.git/*' -not -path 'native/bpf2socks/build/*' -print0 | sort -z | xargs -0 sha256sum
+        cat "$(find_ndk)/source.properties"
+        echo "ldflag=${PAGE_LDFLAG}"
+    } | sha256sum | cut -d' ' -f1
+}
+
+# bpf2socks (native/bpf2socks): the eBPF-to-SOCKS bridge of the root bpf2socks mode.
 build_bpf2socks() {
     local arch="$1" dest="module/bin/$1" ndk
+    local vfile="${dest}/bpf2socks.version"
     [[ -f native/bpf2socks/Makefile ]] || { echo "native/bpf2socks is missing (run: git submodule update --init)" >&2; exit 1; }
+    local hash; hash=$(bpf2socks_src_hash)
+    if [[ -x "${dest}/bpf2socks" && -f "$vfile" && "$(cat "$vfile")" == "$hash" ]]; then
+        echo "==> ${dest}/bpf2socks is up to date, skipping build"
+        return
+    fi
     ndk=$(realpath "$(find_ndk)")   # make -C changes directory
     echo "==> building bpf2socks for ${arch}"
     ANDROID_NDK_HOME="$ndk" make -C native/bpf2socks android ABI="$arch" ANDROID_API=26 \
         ANDROID_LDFLAGS="$PAGE_LDFLAG"
     mkdir -p "$dest"
     install -m 0755 "native/bpf2socks/build/android/${arch}/libbpf2socks.so" "${dest}/bpf2socks"
+    echo -n "$hash" > "$vfile"
 }
 
 # BusyBox for the non-root app (its applets are symlinked into files/module/bin at runtime, NonRootEnv),
@@ -600,7 +615,7 @@ verify_flashable() {
         *armeabi-v7a*) abis="armeabi-v7a" ;;
         *x86_64*)      abis="x86_64" ;;
         *-x86.apk)     abis="x86" ;;
-        *)             abis="arm64-v8a armeabi-v7a x86_64 x86" ;;
+        *)             abis="${MV_ABIS:-arm64-v8a armeabi-v7a x86_64 x86}" ;;
     esac
     for abi in $abis; do
         for lib in libxray.so libxhuskydg_helper.so libbusybox.so libbpf2socks.so; do
@@ -615,8 +630,10 @@ verify_flashable() {
 }
 
 build_apk() {
-    local a f name
-    for a in arm64-v8a armeabi-v7a x86_64 x86; do
+    local a f name abis
+    read -r -a abis <<< "${MV_ABIS:-arm64-v8a armeabi-v7a x86_64 x86}"
+    rm -rf app/src/main/jniLibs
+    for a in "${abis[@]}"; do
         build_xray "$a"; build_helper "$a"; build_bpf2socks "$a"; build_busybox "$a"; stage_jnilibs "$a"
     done
     echo "==> ${GRADLE_CMD} assembleRelease"

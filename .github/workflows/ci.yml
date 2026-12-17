@@ -218,6 +218,14 @@ jobs:
           sed -i "s|^updateJson=.*|updateJson=https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/alpha-build/update.json|" module/module.prop
           grep '^version=' module/module.prop
 
+      - name: Stamp prerelease version (dev only)
+        if: github.ref == 'refs/heads/dev'
+        run: |
+          set -e
+          base=$(sed -n 's/^version=//p' module/module.prop | head -n 1 | tr -d '\r' | awk '{print $1}')
+          sed -i "s|^version=.*|version=${base}-dev-${GITHUB_SHA::8}|" module/module.prop
+          grep '^version=' module/module.prop
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -235,20 +243,47 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.4.1'
-          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/alpha' }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/alpha' && github.ref != 'refs/heads/dev' }}
 
-      # build.sh skips the xray and helper builds when the binaries in
-      # module/bin/<arch>/ match their .version stamps, so restoring those files is
-      # all that is needed. The key hashes the sources they are built from.
-      - name: Cache xray + helper binaries
+      - name: NDK revision
+        id: ndk
+        run: |
+          echo "rev=$(sed -n 's/^Pkg.Revision *= *//p' "$ANDROID_NDK_HOME/source.properties")" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF" = "refs/heads/dev" ]; then echo "abis=arm64" >> "$GITHUB_OUTPUT"; else echo "abis=all" >> "$GITHUB_OUTPUT"; fi
+
+      # Independent per-component caches so editing service/*.c or WebUI never forces
+      # a 4-ABI rebuild of Xray-core, BoringSSL+libcurl, bpf2socks, or BusyBox.
+      - name: Cache xray binaries
         uses: actions/cache@v4
         with:
           path: |
             module/bin/*/xray
             module/bin/*/xray.version
+          key: bins-xray-${{ steps.ndk.outputs.abis }}-${{ steps.ndk.outputs.rev }}-${{ hashFiles('core/xray-core/**') }}
+
+      - name: Cache curl + BoringSSL archives
+        uses: actions/cache@v4
+        with:
+          path: |
+            native/curl/.deps
+            native/curl/.build
+          key: bins-curl-${{ steps.ndk.outputs.abis }}-${{ steps.ndk.outputs.rev }}-${{ hashFiles('native/curl/**') }}
+
+      - name: Cache bpf2socks binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            module/bin/*/bpf2socks
+            module/bin/*/bpf2socks.version
+          key: bins-bpf2socks-${{ steps.ndk.outputs.abis }}-${{ steps.ndk.outputs.rev }}-${{ hashFiles('native/bpf2socks/**') }}
+
+      - name: Cache helper binaries
+        uses: actions/cache@v4
+        with:
+          path: |
             module/bin/*/xhuskydg_helper
             module/bin/*/xhuskydg_helper.version
-          key: bins-xray-${{ hashFiles('core/xray-core/**') }}-helper-${{ hashFiles('native/**') }}-build-${{ hashFiles('build.sh') }}
+          key: bins-helper-${{ steps.ndk.outputs.abis }}-${{ steps.ndk.outputs.rev }}-${{ hashFiles('core/xray-core/**', 'native/jni/**', 'native/curl/**', 'build.sh') }}
 
       # Secret MV2R_KEYSTORE_ENV = the whole content of MV2R_KEYSTORE.env
       # (MV_KEYSTORE_BASE64, MV_KEYSTORE_PASSWORD, MV_KEY_ALIAS, MV_KEY_PASSWORD);
@@ -274,11 +309,6 @@ jobs:
             exit 1
           fi
 
-      # APKs only (build.sh checks each one doubles as a flashable module zip).
-      - name: NDK revision
-        id: ndk
-        run: echo "rev=$(sed -n 's/^Pkg.Revision *= *//p' "$ANDROID_NDK_HOME/source.properties")" >> "$GITHUB_OUTPUT"
-
       - name: Restore busybox cache
         id: bb-cache
         uses: actions/cache/restore@v4
@@ -286,10 +316,11 @@ jobs:
           path: |
             module/bin/*/busybox
             module/bin/*/busybox.version
-          key: busybox-${{ steps.ndk.outputs.rev }}-${{ hashFiles('native/busybox/**', 'native/busybox-jni/**') }}
+          key: busybox-${{ steps.ndk.outputs.abis }}-${{ steps.ndk.outputs.rev }}-${{ hashFiles('native/busybox/**', 'native/busybox-jni/**') }}
 
       - name: Run release packager
         env:
+          MV_ABIS: ${{ github.ref == 'refs/heads/dev' && 'arm64-v8a' || '' }}
           MV_KEYSTORE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.MV_KEYSTORE_PASSWORD || '' }}
           MV_KEY_ALIAS: ${{ github.event_name != 'pull_request' && secrets.MV_KEY_ALIAS || '' }}
           MV_KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.MV_KEY_PASSWORD || '' }}
@@ -297,9 +328,9 @@ jobs:
           chmod +x build.sh
           ./build.sh
 
-      # Saved even if a later step (e.g. Gradle) failed; x86 is built last, so all four ABIs are there.
+      # Saved even if a later step (e.g. Gradle) failed.
       - name: Save busybox cache
-        if: always() && steps.bb-cache.outputs.cache-hit != 'true' && hashFiles('module/bin/x86/busybox.version') != ''
+        if: always() && steps.bb-cache.outputs.cache-hit != 'true' && hashFiles('module/bin/*/busybox.version') != ''
         uses: actions/cache/save@v4
         with:
           path: |
@@ -319,6 +350,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload x86_64 artifact
+        if: github.ref != 'refs/heads/dev'
         uses: actions/upload-artifact@v4
         with:
           name: magic_v2ray-x86_64
@@ -326,6 +358,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload armeabi-v7a artifact
+        if: github.ref != 'refs/heads/dev'
         uses: actions/upload-artifact@v4
         with:
           name: magic_v2ray-armeabi-v7a
@@ -333,6 +366,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload x86 artifact
+        if: github.ref != 'refs/heads/dev'
         uses: actions/upload-artifact@v4
         with:
           name: magic_v2ray-x86
@@ -340,6 +374,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload universal artifact
+        if: github.ref != 'refs/heads/dev'
         uses: actions/upload-artifact@v4
         with:
           name: magic_v2ray-universal
@@ -350,6 +385,7 @@ jobs:
   # Only core/xray-core is needed, so the Android submodules are not fetched.
   windows:
     name: Build Windows installer (.exe)
+    if: github.ref != 'refs/heads/dev'
     runs-on: ubuntu-latest
     needs: [webui]
     steps:
@@ -473,6 +509,63 @@ jobs:
           env:
             GH_TOKEN: ${{ github.token }}
           run: gh release edit "${{ steps.ver.outputs.tag }}" --draft=false
+
+  release_dev:
+      name: Publish Dev Pre-release (arm64-v8a)
+      runs-on: ubuntu-latest
+      needs: [build]
+      if: github.ref == 'refs/heads/dev'
+      permissions:
+        contents: write
+      concurrency:
+        group: dev-prerelease
+        cancel-in-progress: false
+      steps:
+        - uses: actions/checkout@v4
+          with:
+            fetch-depth: 0
+
+        - name: Download arm64-v8a APK
+          uses: actions/download-artifact@v4
+          with:
+            name: magic_v2ray-arm64-v8a
+            path: dist
+
+        - name: Prepare tag and release notes
+          id: meta
+          run: |
+            set -e
+            base=$(sed -n 's/^version=//p' module/module.prop | head -n 1 | tr -d '\r' | awk '{print $1}')
+            tag="${base}-dev-${GITHUB_SHA::8}"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "title=${tag} (TPROXY arm64-v8a Pre-release)" >> "$GITHUB_OUTPUT"
+            commits=$(git log --pretty=format:'- %s (%h)' "origin/alpha..${GITHUB_SHA}" 2>/dev/null || git log -n 5 --pretty=format:'- %s (%h)')
+            {
+              printf '## Magic V2Ray `%s` — Pre-release (`arm64-v8a`)\n\n' "$tag"
+              printf -- '- **ABI**: `arm64-v8a` only (APK doubles as a flashable Magisk / KernelSU / APatch module `.zip`)\n'
+              printf -- '- **Root Engines**: `TUN`, `TPROXY` (native `xt_TPROXY`), `bpf2socks`\n\n'
+              if [ -n "$commits" ]; then
+                printf '### Changes since `alpha`\n%s\n' "$commits"
+              fi
+            } > "$RUNNER_TEMP/notes.md"
+
+        - name: Create GitHub Pre-release (draft)
+          uses: softprops/action-gh-release@v2
+          with:
+            tag_name: ${{ steps.meta.outputs.tag }}
+            name: ${{ steps.meta.outputs.title }}
+            target_commitish: ${{ github.sha }}
+            body_path: ${{ runner.temp }}/notes.md
+            draft: true
+            prerelease: true
+            fail_on_unmatched_files: true
+            files: |
+              dist/*-arm64-v8a.apk
+
+        - name: Publish Pre-release
+          env:
+            GH_TOKEN: ${{ github.token }}
+          run: gh release edit "${{ steps.meta.outputs.tag }}" --draft=false --prerelease=true
 
   # Alpha builds are no longer GitHub releases: every push to `alpha` force-pushes
   # one fresh orphan commit to the `alpha-build` branch holding the three APKs with
