@@ -408,7 +408,9 @@
                         <label for="set-rootengine"><span data-i18n="lbl_rootengine">Root engine</span><small data-i18n="desc_rootengine">Choose the approach that will proxy your traffic</small></label>
                         <select id="set-rootengine">
                             <option value="tun">TUN</option>
-                            <option value="bpf2socks">bpf2socks</option>
+                            <option value="tproxy">TPROXY</option>
+                            <option value="tun2socks">TUN2SOCKS</option>
+                            <option value="bpf2socks">BPF2SOCKS</option>
                         </select>
                     </div>
                     <div class="setting-item-row toggle-row">
@@ -885,6 +887,7 @@
                     <a class="about-link" data-about-link="openxtun" href="#" target="_blank" rel="noopener noreferrer" onclick="openExternalLink(event, this)"><span>openxtun</span><svg class="about-link-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></a>
                     <a class="about-link" data-about-link="curl" href="#" target="_blank" rel="noopener noreferrer" onclick="openExternalLink(event, this)"><span>curl-android</span><svg class="about-link-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></a>
                     <a class="about-link" data-about-link="bpf2socks" href="#" target="_blank" rel="noopener noreferrer" onclick="openExternalLink(event, this)"><span>bpf2socks</span><svg class="about-link-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></a>
+                    <a class="about-link" data-about-link="hevtun" href="#" target="_blank" rel="noopener noreferrer" onclick="openExternalLink(event, this)"><span>hev-socks5-tunnel</span><svg class="about-link-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></a>
                     <p class="about-license" data-i18n="about_license">Open source under the GNU General Public License v3.0.</p>
                 </div>
             </section>

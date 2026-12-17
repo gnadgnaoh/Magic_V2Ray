@@ -243,7 +243,9 @@ xray_sha256() { sha256sum "module/bin/$1/xray" | cut -d' ' -f1; }
 helper_src_hash() {
     local arch="$1"
     { find native -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.h' \) -not -path 'native/tests/*' \
-            -not -path 'native/curl/*' -not -path 'native/bpf2socks/*' -not -path 'native/busybox*' -not -path 'native/.build-busybox/*' -print0 | sort -z | xargs -0 sha256sum
+            -not -path 'native/curl/*' -not -path 'native/bpf2socks/*' \
+            -not -path 'native/hev-socks5-tunnel*' -not -path 'native/.build-hevtun/*' \
+            -not -path 'native/busybox*' -not -path 'native/.build-busybox/*' -print0 | sort -z | xargs -0 sha256sum
       echo "xtables_lock=${MV_XTABLES_LOCK}"
       echo "curl=$(curl_src_hash)"
       echo "ldflag=${PAGE_LDFLAG}"
@@ -320,6 +322,53 @@ build_bpf2socks() {
     install -m 0755 "native/bpf2socks/build/android/${arch}/libbpf2socks.so" "${dest}/bpf2socks"
 }
 
+# hev-socks5-tunnel (native/hev-socks5-tunnel + native/hev-socks5-tunnel-jni flow-metadata patches)
+# for the root "tun2socks" mode. Patched in native/.build-hevtun/src so the submodule stays clean.
+hevtun_src_hash() {
+    {
+        find native/hev-socks5-tunnel native/hev-socks5-tunnel-jni \
+            -type f \( -name '*.c' -o -name '*.h' -o -name '*.S' -o -name '*.mk' -o -name '*.patch' \) \
+            -not -path '*/.git/*' -print0 | sort -z | xargs -0 sha256sum
+        cat "$(find_ndk)/source.properties"
+    } | sha256sum | cut -d' ' -f1
+}
+
+build_hevtun() {
+    local arch="$1" root="$PWD"
+    local dest="module/bin/${arch}"
+    local vfile="${dest}/hev-socks5-tunnel.version"
+    [[ -f native/hev-socks5-tunnel/Android.mk && -f native/hev-socks5-tunnel/third-part/lwip/Android.mk ]] \
+        || { echo "native/hev-socks5-tunnel is missing (run: git submodule update --init --recursive)" >&2; exit 1; }
+    local ndk hash; ndk=$(find_ndk); hash=$(hevtun_src_hash)
+    if [[ "$FORCE_UPDATE_HEVTUN" != "1" && -x "${dest}/hev-socks5-tunnel" && -f "$vfile" && "$(cat "$vfile")" == "$hash" ]]; then
+        echo "==> ${dest}/hev-socks5-tunnel is up to date, skipping build"
+        return
+    fi
+    echo "==> building hev-socks5-tunnel for ${arch} (NDK: ${ndk})"
+    local out="${root}/native/.build-hevtun"
+    local psrc="${out}/src"
+    if [[ ! -f "${out}/.src_stamp" || "$(cat "${out}/.src_stamp" 2>/dev/null)" != "$hash" ]]; then
+        rm -rf "$psrc"
+        mkdir -p "$out"
+        cp -rL native/hev-socks5-tunnel "$psrc"
+        find "$psrc" -name '.git' -exec rm -rf {} +
+        cp -f native/hev-socks5-tunnel-jni/src/* "$psrc/src/"
+        git apply --no-index --directory="native/.build-hevtun/src" native/hev-socks5-tunnel-jni/0001-flow-metadata.patch
+        git apply --no-index --directory="native/.build-hevtun/src" native/hev-socks5-tunnel-jni/0002-udp-socket-lifetime.patch
+        echo -n "$hash" > "${out}/.src_stamp"
+    fi
+    "$ndk/ndk-build" -C "$psrc" -j"$(nproc 2>/dev/null || echo 4)" \
+        NDK_PROJECT_PATH=. \
+        HEV_TUNNEL_PATH="$psrc" \
+        REV_ID="mv2r" \
+        APP_BUILD_SCRIPT="${root}/native/hev-socks5-tunnel-jni/Android.mk" \
+        NDK_APPLICATION_MK="${root}/native/hev-socks5-tunnel-jni/Application.mk" \
+        APP_ABI="$arch" NDK_OUT="${out}/obj" NDK_LIBS_OUT="${out}/libs"
+    mkdir -p "$dest"
+    install -m 0755 "${out}/libs/${arch}/hev-socks5-tunnel-cli" "${dest}/hev-socks5-tunnel"
+    echo -n "$hash" > "$vfile"
+}
+
 # BusyBox for the non-root app (its applets are symlinked into files/module/bin at runtime, NonRootEnv),
 # built static with ndk-build from native/busybox (topjohnwu/ndk-busybox, GPLv2); native/busybox-jni holds the
 # build files and the libselinux / pcre2 submodules. Needs NDK r27+ (16 KB pages). Cached like the helper.
@@ -361,12 +410,14 @@ build_busybox() {
 stage_jnilibs() {
     local arch="$1"
     local dst="app/src/main/jniLibs/${arch}"
-    need "module/bin/${arch}/xray" "module/bin/${arch}/xhuskydg_helper" "module/bin/${arch}/busybox" "module/bin/${arch}/bpf2socks"
+    need "module/bin/${arch}/xray" "module/bin/${arch}/xhuskydg_helper" "module/bin/${arch}/busybox" \
+         "module/bin/${arch}/bpf2socks" "module/bin/${arch}/hev-socks5-tunnel"
     mkdir -p "$dst"
-    install -m 0755 "module/bin/${arch}/xray"             "$dst/libxray.so"
-    install -m 0755 "module/bin/${arch}/xhuskydg_helper"  "$dst/libxhuskydg_helper.so"
-    install -m 0755 "module/bin/${arch}/busybox"          "$dst/libbusybox.so"
-    install -m 0755 "module/bin/${arch}/bpf2socks"        "$dst/libbpf2socks.so"
+    install -m 0755 "module/bin/${arch}/xray"              "$dst/libxray.so"
+    install -m 0755 "module/bin/${arch}/xhuskydg_helper"   "$dst/libxhuskydg_helper.so"
+    install -m 0755 "module/bin/${arch}/busybox"           "$dst/libbusybox.so"
+    install -m 0755 "module/bin/${arch}/bpf2socks"         "$dst/libbpf2socks.so"
+    install -m 0755 "module/bin/${arch}/hev-socks5-tunnel" "$dst/libhev_socks5_tunnel.so"
     echo "    staged $dst"
 }
 
@@ -393,6 +444,8 @@ check_apk_tools() {
     [[ -f core/xray-core/go.mod ]] || problems+=("core/xray-core is missing (run: git submodule update --init --recursive).")
     [[ -f native/busybox/Android.mk && -d native/busybox-jni/selinux/libselinux && -d native/busybox-jni/pcre/src ]] \
         || problems+=("busybox sources are missing (run: git submodule update --init --recursive).")
+    [[ -f native/hev-socks5-tunnel/Android.mk && -f native/hev-socks5-tunnel/third-part/lwip/Android.mk ]] \
+        || problems+=("hev-socks5-tunnel sources are missing (run: git submodule update --init --recursive).")
     command -v go >/dev/null 2>&1 || problems+=("Go is not installed (see core/xray-core/go.mod for the required version): https://go.dev/dl/")
 
     [[ -f ./gradlew && ! -x ./gradlew ]] && chmod +x ./gradlew
@@ -603,7 +656,7 @@ verify_flashable() {
         *)             abis="${MV_ABIS}" ;;
     esac
     for abi in $abis; do
-        for lib in libxray.so libxhuskydg_helper.so libbusybox.so libbpf2socks.so; do
+        for lib in libxray.so libxhuskydg_helper.so libbusybox.so libbpf2socks.so libhev_socks5_tunnel.so; do
             grep -q " lib/${abi}/${lib}\$" <<<"$list" || { echo "!! $f is missing lib/${abi}/${lib}" >&2; exit 1; }
         done
         # the xray in the APK must be the one whose digest this ABI's helper has compiled in
@@ -619,7 +672,7 @@ build_apk() {
     rm -rf app/src/main/jniLibs
     export MV_ABIS
     for a in $MV_ABIS; do
-        build_xray "$a"; build_helper "$a"; build_bpf2socks "$a"; build_busybox "$a"; stage_jnilibs "$a"
+        build_xray "$a"; build_helper "$a"; build_bpf2socks "$a"; build_hevtun "$a"; build_busybox "$a"; stage_jnilibs "$a"
     done
     echo "==> ${GRADLE_CMD} assembleRelease (ABIs: ${MV_ABIS})"
     rm -f app/build/outputs/apk/release/*.apk
@@ -636,6 +689,7 @@ build_apk() {
 FORCE_UPDATE_XRAY=0
 FORCE_UPDATE_HELPER=0
 FORCE_UPDATE_BUSYBOX=0
+FORCE_UPDATE_HEVTUN=0
 PREPARE=0
 # Space/comma-separated ABI list to build (e.g. MV_ABIS="arm64-v8a").
 MV_ABIS="${MV_ABIS:-arm64-v8a armeabi-v7a x86_64 x86}"
@@ -650,8 +704,9 @@ for a in "$@"; do
         --update-xray)     FORCE_UPDATE_XRAY=1 ;;
         --update-helper)   FORCE_UPDATE_HELPER=1 ;;
         --update-busybox)  FORCE_UPDATE_BUSYBOX=1 ;;
+        --update-hevtun)   FORCE_UPDATE_HEVTUN=1 ;;
         --prepare)         PREPARE=1 ;;
-        *) echo "usage: $0 [--prepare] [--update-xray] [--update-helper] [--update-busybox]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--prepare] [--update-xray] [--update-helper] [--update-busybox] [--update-hevtun]" >&2; exit 2 ;;
     esac
 done
 

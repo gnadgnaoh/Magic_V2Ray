@@ -131,7 +131,7 @@ tasks.register('checkNativeLibs') {
     doFirst {
         def missing = []
         mvAbis.each { abi ->
-            ['libxray.so', 'libxhuskydg_helper.so', 'libbusybox.so', 'libbpf2socks.so'].each { lib ->
+            ['libxray.so', 'libxhuskydg_helper.so', 'libbusybox.so', 'libbpf2socks.so', 'libhev_socks5_tunnel.so'].each { lib ->
                 if (!file("src/main/jniLibs/$abi/$lib").isFile()) missing << "$abi/$lib"
             }
         }

@@ -236,6 +236,66 @@ static void dns_nat_redirect_scenario(void)
     free(orig);
 }
 
+/* mangle/PREROUTING -> HOTSPOT_PREROUTING: TPROXY rev 1 (v4 + v6, --on-ip, --on-port, --tproxy-mark) + EAGAIN replay */
+static void tproxy_scenario(int family, bool v6)
+{
+    setfam(family);
+    init_table(0x1f /* all 5 mangle hooks */, true);
+    uint8_t *orig = malloc(cur.size); size_t osz = cur.size; memcpy(orig, cur.entries, osz);
+    const char *lip = v6 ? "::1" : "127.0.0.1";
+    const uint32_t pmark = 0x40000000u;
+
+    ipt_spec hook = IPT_SPEC(.target = MVT_JUMP, .jump_chain = "HOTSPOT_PREROUTING");
+    ipt_spec tp_tcp = IPT_SPEC(.proto = IPPROTO_TCP, .mark_match = true, .mark_val = pmark, .mark_mask = pmark,
+                               .target = MVT_TPROXY, .tproxy_ip = lip, .tproxy_port = 812,
+                               .tproxy_mark = pmark, .tproxy_mask = pmark);
+    ipt_spec tp_udp = IPT_SPEC(.proto = IPPROTO_UDP, .in_if = "ap+",
+                               .target = MVT_TPROXY, .tproxy_ip = lip, .tproxy_port = 812,
+                               .tproxy_mark = pmark, .tproxy_mask = pmark);
+
+    ipt_tx *t = ipt_tx_begin(family, "mangle"); assert(t);
+    OK(ipt_new_chain(t, "HOTSPOT_PREROUTING"));
+    /* validation: TPROXY requires TCP/UDP, non-zero port, and matching family IP */
+    assert(ipt_append(t, "HOTSPOT_PREROUTING", &IPT_SPEC(.proto = v6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP,
+                      .target = MVT_TPROXY, .tproxy_ip = lip, .tproxy_port = 812)) == -EINVAL);
+    assert(ipt_append(t, "HOTSPOT_PREROUTING", &IPT_SPEC(.proto = IPPROTO_TCP,
+                      .target = MVT_TPROXY, .tproxy_ip = lip, .tproxy_port = 0)) == -EINVAL);
+    assert(ipt_append(t, "HOTSPOT_PREROUTING", &IPT_SPEC(.proto = IPPROTO_TCP,
+                      .target = MVT_TPROXY, .tproxy_ip = v6 ? "127.0.0.1" : "::1", .tproxy_port = 812)) == -EINVAL);
+
+    /* pass stack buffer for tproxy_ip and clobber it before EAGAIN commit to verify spec_store deep copy */
+    char stack_ip[32];
+    snprintf(stack_ip, sizeof stack_ip, "%s", lip);
+    ipt_spec tp_tcp_stack = tp_tcp;
+    tp_tcp_stack.tproxy_ip = stack_ip;
+    OK(ipt_append(t, "HOTSPOT_PREROUTING", &tp_tcp_stack));
+    memset(stack_ip, 'x', sizeof stack_ip - 1);
+
+    OK(ipt_append(t, "HOTSPOT_PREROUTING", &tp_udp));
+    OK(ipt_insert(t, "PREROUTING", 1, &hook));
+    eagain_once = 1;
+    OK(ipt_tx_commit(t));
+
+    t = ipt_tx_begin(family, "mangle"); assert(t);
+    assert(ipt_check(t, "HOTSPOT_PREROUTING", &tp_tcp) == 0);
+    assert(ipt_check(t, "HOTSPOT_PREROUTING", &tp_udp) == 0);
+    /* mismatched port or mark must not match */
+    assert(ipt_check(t, "HOTSPOT_PREROUTING", &IPT_SPEC(.proto = IPPROTO_UDP, .in_if = "ap+",
+                     .target = MVT_TPROXY, .tproxy_ip = lip, .tproxy_port = 813,
+                     .tproxy_mark = pmark, .tproxy_mask = pmark)) == -ENOENT);
+    assert(ipt_check(t, "HOTSPOT_PREROUTING", &IPT_SPEC(.proto = IPPROTO_UDP, .in_if = "ap+",
+                     .target = MVT_TPROXY, .tproxy_ip = lip, .tproxy_port = 812,
+                     .tproxy_mark = 1, .tproxy_mask = 1)) == -ENOENT);
+
+    OK(ipt_delete(t, "PREROUTING", &hook));
+    OK(ipt_flush_chain(t, "HOTSPOT_PREROUTING"));
+    OK(ipt_delete_chain(t, "HOTSPOT_PREROUTING"));
+    OK(ipt_tx_commit(t));
+    if (cur.size != osz || memcmp(cur.entries, orig, osz)) { printf("FAIL: TPROXY teardown left residue\n"); exit(1); }
+    printf("  v%d: HOTSPOT_PREROUTING TPROXY (--on-port 812) + teardown ok\n", v6 ? 6 : 4);
+    free(orig);
+}
+
 int main(void)
 {
     ipt_set_backend(&FK);
@@ -245,6 +305,8 @@ int main(void)
     tun_block_scenario(AF_INET, false);
     tun_block_scenario(AF_INET6, true);
     dns_nat_redirect_scenario();
+    tproxy_scenario(AF_INET, false);
+    tproxy_scenario(AF_INET6, true);
     puts("PASS");
     return 0;
 }

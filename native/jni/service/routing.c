@@ -219,9 +219,17 @@ static const struct { uint32_t lo, hi; bool cur; } HIDE_RANGES[] = {
 static const struct { int proto, port, rej; const char *dst; } HIDE_PORTS[] = {
     { IPPROTO_TCP, TUN_PORT,        MVR_TCP_RESET, TUN_ADDR       },
     { IPPROTO_TCP, PLAIN_POOL_PORT, MVR_TCP_RESET, PLAIN_POOL_NET },
+    { IPPROTO_TCP, BPF_SOCKS_PORT,  MVR_TCP_RESET, TUN_ADDR       },
+    { IPPROTO_UDP, BPF_SOCKS_PORT,  MVR_DEFAULT,   TUN_ADDR       },
     { IPPROTO_TCP, BPF_DOT_PORT,    MVR_TCP_RESET, "127.0.0.1"    },
     { IPPROTO_TCP, BPF_DNS_PORT,    MVR_TCP_RESET, "127.0.0.1"    },
     { IPPROTO_UDP, BPF_DNS_PORT,    MVR_DEFAULT,   "127.0.0.1"    },
+    { IPPROTO_TCP, TPROXY_PORT,     MVR_TCP_RESET, "127.0.0.1"    },
+    { IPPROTO_UDP, TPROXY_PORT,     MVR_DEFAULT,   "127.0.0.1"    },
+};
+static const struct { int proto, port, rej; const char *dst; } HIDE_PORTS_V6[] = {
+    { IPPROTO_TCP, TPROXY_PORT,     MVR_TCP_RESET, "::1"          },
+    { IPPROTO_UDP, TPROXY_PORT,     MVR_DEFAULT,   "::1"          },
 };
 static void hide_rules(ipt_tx *t, bool add)
 {
@@ -231,6 +239,22 @@ static void hide_rules(ipt_tx *t, bool add)
             ipt_spec sp = SPEC(.proto = HIDE_PORTS[k].proto, .dport_lo = HIDE_PORTS[k].port, .dst = HIDE_PORTS[k].dst,
                                .owner = true, .uid_lo = HIDE_RANGES[i].lo, .uid_hi = HIDE_RANGES[i].hi,
                                .target = MVT_REJECT, .reject_with = HIDE_PORTS[k].rej);
+            if (add) {
+                if (ipt_check(t, "OUTPUT", &sp) != 0) NOP(ipt_insert(t, "OUTPUT", 1, &sp));
+            } else {
+                while (ipt_delete(t, "OUTPUT", &sp) == 0) {}
+            }
+        }
+    }
+}
+static void hide_rules_v6(ipt_tx *t, bool add)
+{
+    for (size_t i = 0; i < sizeof HIDE_RANGES / sizeof *HIDE_RANGES; i++) {
+        if (add && !HIDE_RANGES[i].cur) continue;
+        for (size_t k = 0; k < sizeof HIDE_PORTS_V6 / sizeof *HIDE_PORTS_V6; k++) {
+            ipt_spec sp = SPEC(.proto = HIDE_PORTS_V6[k].proto, .dport_lo = HIDE_PORTS_V6[k].port, .dst = HIDE_PORTS_V6[k].dst,
+                               .owner = true, .uid_lo = HIDE_RANGES[i].lo, .uid_hi = HIDE_RANGES[i].hi,
+                               .target = MVT_REJECT, .reject_with = HIDE_PORTS_V6[k].rej);
             if (add) {
                 if (ipt_check(t, "OUTPUT", &sp) != 0) NOP(ipt_insert(t, "OUTPUT", 1, &sp));
             } else {
@@ -328,15 +352,23 @@ void webui_rules_sync(void)
 
 /* ---------------------------------------------------------- XRAY_MARK build */
 
-static void mark_uid(ipt_tx *t, const char *oif)
+static void mark_uid(ipt_tx *t, const char *oif, bool tcp_udp_only)
 {
-    for (size_t i = 0; i < sizeof UID_LIST / sizeof *UID_LIST; i++)
-        NOP(ipt_append(t, "XRAY_MARK", &SPEC(.out_if = oif, .owner = true, .uid_lo = UID_LIST[i].lo,
-                                             .uid_hi = UID_LIST[i].hi, .target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
+    static const int l4[2] = { IPPROTO_TCP, IPPROTO_UDP };
+    for (size_t i = 0; i < sizeof UID_LIST / sizeof *UID_LIST; i++) {
+        if (tcp_udp_only) {
+            for (int p = 0; p < 2; p++)
+                NOP(ipt_append(t, "XRAY_MARK", &SPEC(.out_if = oif, .proto = l4[p], .owner = true, .uid_lo = UID_LIST[i].lo,
+                                                     .uid_hi = UID_LIST[i].hi, .target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
+        } else {
+            NOP(ipt_append(t, "XRAY_MARK", &SPEC(.out_if = oif, .owner = true, .uid_lo = UID_LIST[i].lo,
+                                                 .uid_hi = UID_LIST[i].hi, .target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
+        }
+    }
 }
 
 /* Proxying chain, shared by IPv4 and IPv6-enabled (the shell duplicated it). */
-static void build_xray_mark(ipt_tx *t, bool v6, const cfg_t *c)
+static void build_xray_mark(ipt_tx *t, bool v6, const cfg_t *c, bool tcp_udp_only)
 {
     const char *always = v6 ? ALWAYS_V6 : ALWAYS_V4;
     const char *const *skip = v6 ? c->skip6 : c->skip4; int ns = v6 ? c->n6 : c->n4;
@@ -356,11 +388,11 @@ static void build_xray_mark(ipt_tx *t, bool v6, const cfg_t *c)
         NOP(ipt_append(t, "XRAY_MARK", &SPEC(.owner = true, .uid_lo = UID_EXCLUDE[i], .uid_hi = UID_EXCLUDE[i], .target = MVT_RETURN)));
     if (c->mode == 1) {                  /* Wi-Fi/Ethernet only: bypass mobile */
         for (int i = 0; i < 4; i++) NOP(ipt_append(t, "XRAY_MARK", &SPEC(.out_if = MOBILE_IF[i], .target = MVT_RETURN)));
-        mark_uid(t, NULL);
+        mark_uid(t, NULL, tcp_udp_only);
     } else if (c->mode == 2) {           /* mobile only: mark only there, everything else falls through */
-        for (int i = 0; i < 4; i++) mark_uid(t, MOBILE_IF[i]);
+        for (int i = 0; i < 4; i++) mark_uid(t, MOBILE_IF[i], tcp_udp_only);
         NOP(ipt_append(t, "XRAY_MARK", &SPEC(.target = MVT_RETURN)));
-    } else mark_uid(t, NULL);
+    } else mark_uid(t, NULL, tcp_udp_only);
     NOP(ipt_append(t, "OUTPUT", &SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_MARK")));
 }
 
@@ -624,11 +656,192 @@ static int apply_bpf_rules(const cfg_t *c, const char *token)
     return 0;
 }
 
+/* In TPROXY mode, Xray's transparent TCP/FakeUDP replies to tethered hotspot clients carry uid MV_XRAY_UID.
+ * When upstreamIface pins MV_XRAY_UID at pref 1000 (e.g. Auto Workaround), look up connected link routes in
+ * main / local_network (suppress_prefixlength 0 skips default routes) ahead of pref 1000 so replies reach
+ * hotspot clients instead of leaving through the upstream WAN interface. */
+#define TPROXY_TETHER_PREF_MAIN  990
+#define TPROXY_TETHER_PREF_LOCAL 991
+
+static void tproxy_tether_uid_rules(int fam, bool add)
+{
+    rule_del(fam, TPROXY_TETHER_PREF_MAIN, true);
+    rule_del(fam, TPROXY_TETHER_PREF_LOCAL, true);
+    if (!add) return;
+    nl_rule r = NL_RULE(fam);
+    r.has_uid = true; r.uid_lo = r.uid_hi = MV_XRAY_UID;
+    r.suppress_plen = 0;
+    r.pref = TPROXY_TETHER_PREF_MAIN;
+    r.table = RT_TABLE_MAIN;
+    NOP(nl_rule_add(&r));
+    int ltbl = read_table_index("local_network");
+    if (ltbl > 0 && ltbl != (int)RT_TABLE_MAIN) {
+        r.pref = TPROXY_TETHER_PREF_LOCAL;
+        r.table = ltbl;
+        NOP(nl_rule_add(&r));
+    }
+}
+
+/* mangle/PREROUTING chain for TPROXY mode (reuses HOTSPOT_PREROUTING so webui_rules_sync and clear_routing_rules
+ * manage it identically to TUN mode). Intercepts:
+ *   1. Local app packets rerouted from mangle/OUTPUT (already carrying PROXY_MARK).
+ *   2. Tethered hotspot client traffic arriving on hotspot interfaces (when Allow Tether is enabled).
+ * Incoming WAN reply packets on wlan0 / rmnet+ carry neither PROXY_MARK nor a hotspot iif, so they pass untouched. */
+static void build_tproxy_prerouting(ipt_tx *t, bool v6, const cfg_t *c)
+{
+    const char *laddr = v6 ? "::1" : "127.0.0.1";
+    const char *const *skip = v6 ? c->skip6 : c->skip4;
+    int ns = v6 ? c->n6 : c->n4;
+    static const int l4[2] = { IPPROTO_TCP, IPPROTO_UDP };
+
+    NOP(ipt_new_chain(t, "HOTSPOT_PREROUTING"));
+    NOP(ipt_flush_chain(t, "HOTSPOT_PREROUTING"));
+
+    for (int p = 0; p < 2; p++)
+        NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.proto = l4[p], .mark_match = true, .mark_val = PROXY_MARK, .mark_mask = PROXY_MARK,
+                                                      .target = MVT_TPROXY, .tproxy_ip = laddr, .tproxy_port = TPROXY_PORT,
+                                                      .tproxy_mark = PROXY_MARK, .tproxy_mask = PROXY_MARK)));
+    NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.mark_match = true, .mark_val = PROXY_MARK, .mark_mask = PROXY_MARK, .target = MVT_RETURN)));
+    NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = "lo", .target = MVT_RETURN)));
+
+    if (c->tether) {
+        int n_hs = 0;
+        const char *const *hs = tether_selectors(&n_hs);
+        /* Capture tethered DNS (including queries to the phone's hotspot gateway IP) before LAN bypass CIDRs. */
+        for (int i = 0; i < n_hs; i++)
+            for (int p = 0; p < 2; p++)
+                NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = hs[i], .proto = l4[p], .dport_lo = 53,
+                                                              .target = MVT_TPROXY, .tproxy_ip = laddr, .tproxy_port = TPROXY_PORT,
+                                                              .tproxy_mark = PROXY_MARK, .tproxy_mask = PROXY_MARK)));
+        for (int i = 0; i < ns; i++)
+            NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.dst = skip[i], .target = MVT_RETURN)));
+        for (int i = 0; i < n_hs; i++)
+            for (int p = 0; p < 2; p++)
+                NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = hs[i], .proto = l4[p],
+                                                              .target = MVT_TPROXY, .tproxy_ip = laddr, .tproxy_port = TPROXY_PORT,
+                                                              .tproxy_mark = PROXY_MARK, .tproxy_mask = PROXY_MARK)));
+    }
+
+    ipt_spec hook = SPEC(.target = MVT_JUMP, .jump_chain = "HOTSPOT_PREROUTING");
+    while (ipt_delete(t, "PREROUTING", &hook) == 0) {}
+    NOP(ipt_insert(t, "PREROUTING", 1, &hook));
+}
+
+static int apply_tproxy_rules(const cfg_t *c)
+{
+    const char *ifaces[16]; int n_if = 0;
+    for (int i = 0; i < c->nb; i++) ifaces[n_if++] = c->bypass[i];
+    if (c->mode == 1) for (size_t i = 0; i < sizeof MOBILE_IF / sizeof *MOBILE_IF; i++) ifaces[n_if++] = MOBILE_IF[i];
+    if (c->mode == 2) { ifaces[n_if++] = "wlan+"; ifaces[n_if++] = "eth+"; }
+
+    enable_forward(c->ipv6);
+    sync_exclude_apps();
+    loosen_rp_filter();
+
+    if (nl_route_add_local_default(AF_INET, 100) < 0) {
+        log_msg("tproxy: cannot install IPv4 local default route in table 100");
+        return 1;
+    }
+    ip_rule(AF_INET, 0, 1010, 100, NULL, NULL, NULL, -1, 0, true, PROXY_MARK);
+    if (c->tether) tproxy_tether_uid_rules(AF_INET, true);
+
+    ipt_tx *t = begin(AF_INET, "mangle");
+    if (!t) return 1;
+    build_xray_mark(t, false, c, true);
+    build_tproxy_prerouting(t, false, c);
+    g_web_port = webui_port();
+    if (g_web_port) web_rules(t, g_web_port, true);
+    int rc = ipt_tx_commit(t);
+    if (rc < 0) {
+        log_msg("tproxy: kernel rejected IPv4 TPROXY rules (%s); CONFIG_NETFILTER_XT_TARGET_TPROXY may be unavailable", strerror(-rc));
+        return 1;
+    }
+
+    if ((t = begin(AF_INET, "filter"))) {
+        hide_rules(t, true);
+        pthread_mutex_lock(&g_allow_mu);
+        g_allowed_uid = -1;
+        proxy_allow_locked(t, self_app_uid(1));
+        pthread_mutex_unlock(&g_allow_mu);
+        commit(t, "v4 filter (tproxy)");
+    }
+
+    {
+        const char *bifs[8]; int nbi = 0;
+        for (int i = 0; i < c->nb && nbi < 8; i++) bifs[nbi++] = c->bypass[i];
+        dns_nat_apply(c, bifs, nbi, false);
+    }
+
+    const char *skip6[32]; int n6 = 0;
+    for (int i = 0; i < c->n6; i++) if (strcmp(c->skip6[i], "::ffff:0:0/96")) skip6[n6++] = c->skip6[i];
+    int n_hs = 0;
+    const char *const *hs = c->tether ? tether_selectors(&n_hs) : NULL;
+    fake_icmp_apply(c, ifaces, n_if, skip6, n6, hs, n_hs);
+
+    if (c->ipv6) {
+        if (nl_route_add_local_default(AF_INET6, 100) < 0) {
+            log_msg("tproxy: cannot install IPv6 local default route in table 100");
+            return 1;
+        }
+        ip_rule(AF_INET6, 0, 1010, 100, NULL, NULL, NULL, -1, 0, true, PROXY_MARK);
+        if (c->tether) tproxy_tether_uid_rules(AF_INET6, true);
+        t = begin(AF_INET6, "mangle");
+        if (!t) return 1;
+        build_xray_mark(t, true, c, true);
+        build_tproxy_prerouting(t, true, c);
+        g_v6_rules = true;
+        g_web_port6 = webui_port();
+        if (g_web_port6) web_rules(t, g_web_port6, true);
+        rc = ipt_tx_commit(t);
+        if (rc < 0) {
+            log_msg("tproxy: kernel rejected IPv6 TPROXY rules (%s)", strerror(-rc));
+            return 1;
+        }
+        if ((t = begin(AF_INET6, "filter"))) {
+            hide_rules_v6(t, true);
+            commit(t, "v6 filter (tproxy)");
+        }
+    } else {
+        if (c->mode != 1 && c->mode != 2) ip_rule(AF_INET6, FR_ACT_UNREACHABLE, 1010, -1, NULL, NULL, NULL, -1, 0, true, PROXY_MARK);
+        if ((t = begin(AF_INET6, "mangle"))) {
+            build_v6_block(t, c);
+            NOP(ipt_new_chain(t, "HOTSPOT_PREROUTING"));
+            NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.target = MVT_DROP)));
+            NOP(ipt_insert(t, "PREROUTING", 1, &SPEC(.target = MVT_JUMP, .jump_chain = "HOTSPOT_PREROUTING")));
+            commit(t, "v6 mangle (tproxy block)");
+        }
+        if ((t = begin(AF_INET6, "filter"))) {
+            NOP(ipt_new_chain(t, "HOTSPOT_FORWARD"));
+            NOP(ipt_append(t, "HOTSPOT_FORWARD", &SPEC(.target = MVT_REJECT, .reject_with = MVR_6_NO_ROUTE)));
+            NOP(ipt_insert(t, "FORWARD", 1, &SPEC(.target = MVT_JUMP, .jump_chain = "HOTSPOT_FORWARD")));
+            commit(t, "v6 filter (tproxy block)");
+        }
+    }
+
+    setup_ula(c);
+    return 0;
+}
+
+static int read_tun_mtu(void)
+{
+    char mv[16]; int mtu = 1350;
+    if (settings_query("mtu", mv, sizeof mv) && mv[0]) mtu = atoi(mv);
+    if (mtu < 1280 || mtu > 9000) mtu = 1350;
+    return mtu;
+}
+
 int apply_routing_rules(void)
 {
     cfg_t c; load_cfg(&c);
     char token[33];
-    if (bpf_config_token(token)) return apply_bpf_rules(&c, token);
+    mv_engine_t eng = active_root_engine(token);
+    if (eng == MV_ENGINE_BPF2SOCKS) return apply_bpf_rules(&c, token);
+    if (eng == MV_ENGINE_TPROXY)    return apply_tproxy_rules(&c);
+    if (eng == MV_ENGINE_TUN2SOCKS) {
+        int mtu = read_tun_mtu();
+        if (!hevtun_running_with(token, mtu, c.ipv6) && hevtun_start(token, mtu, c.ipv6) != 0)
+            return 1;
+    }
 
     setup_ula(&c);
 
@@ -643,7 +856,7 @@ int apply_routing_rules(void)
 
     ipt_tx *t = begin(AF_INET, "mangle");
     if (t) {
-        build_xray_mark(t, false, &c);
+        build_xray_mark(t, false, &c, false);
         NOP(ipt_new_chain(t, "HOTSPOT_PREROUTING"));
         for (int i = 0; i < c.n4; i++) NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.dst = c.skip4[i], .target = MVT_RETURN)));
         if (c.tether) {               /* ICMP too, so it reaches table 100 like tcp/udp */
@@ -696,7 +909,7 @@ int apply_routing_rules(void)
         install_tun_blackhole();
         ip_rule(AF_INET6, 0, 1010, 100, NULL, NULL, NULL, -1, 0, true, PROXY_MARK);
         if ((t = begin(AF_INET6, "mangle"))) {
-            build_xray_mark(t, true, &c);
+            build_xray_mark(t, true, &c, false);
             NOP(ipt_new_chain(t, "HOTSPOT_PREROUTING"));
             for (int i = 0; i < c.n6; i++) NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = TUN_NAME, .in_inv = true, .dst = c.skip6[i], .target = MVT_RETURN)));
             if (c.tether) NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = TUN_NAME, .in_inv = true, .target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
@@ -838,9 +1051,12 @@ void clear_routing_rules(void)
 {
     ipt_tx *t;
     bpf_stop();
+    hevtun_stop();
     tether_guard(false);
     fake_icmp_clear();
     dns_nat_clear();
+    tproxy_tether_uid_rules(AF_INET, false);
+    tproxy_tether_uid_rules(AF_INET6, false);
     if ((t = ipt_tx_begin(AF_INET, "mangle"))) {
         drop_chain(t, "OUTPUT", "XRAY_MARK");
         drop_chain(t, "PREROUTING", "HOTSPOT_PREROUTING");
@@ -878,6 +1094,7 @@ void clear_routing_rules(void)
     }
     rule_del(AF_INET6, 1010, true); rule_del(AF_INET6, 5025, true); rule_del(AF_INET6, 5030, true);
     if ((t = ipt_tx_begin(AF_INET6, "filter"))) {
+        hide_rules_v6(t, false);
         forward_rules(t, false);
         drop_chain(t, "FORWARD", "HOTSPOT_FORWARD");
         drop_tun_block(t);

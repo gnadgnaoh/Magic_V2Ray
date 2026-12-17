@@ -2033,6 +2033,13 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
     // its DNS / default-route rules below can reference it.
     const exposeSocksOn = buildExposedSocksInbounds(settings, null).length > 0;
 
+    const rootEngine = is_nonroot ? "tun" : (settings.rootEngine || "tun");
+    const useBpf = rootEngine === "bpf2socks";
+    const useTun2Socks = rootEngine === "tun2socks";
+    const useTproxy = rootEngine === "tproxy";
+    const useFlowSocks = useBpf || useTun2Socks;
+    const hasTproxy6 = useTproxy && settings.enableIPv6 === true;
+
     // Client DNS rule (port 53 from tun-in / socks-test-in). Defined once so it
     // can be placed either at the very top of routing.rules (hijack ON) or at
     // its original position (hijack OFF) without duplicating the object.
@@ -2041,6 +2048,7 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
         "inboundTag": [
             "socks-test-in",
             "tun-in",
+            ...(hasTproxy6 ? ["tproxy6-in"] : []),
             ...(exposeSocksOn ? [EXPOSE_SOCKS_TAG] : []),
         ],
         "port": 53,
@@ -2152,9 +2160,8 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
     // Policy groups (routing.balancers) used by rules.
     const policyGroups = _buildPolicyGroupOutbounds(settings);
 
-    // bpf2socks root engine: the service recognises it by the flow account. The inbound keeps the tag
-    // "tun-in", so every routing and DNS-hijack rule applies to it unchanged.
-    const useBpf = !is_nonroot && settings.rootEngine === "bpf2socks";
+    // Root engines: the service inspects the active config to pick tun, tproxy, tun2socks or bpf2socks.
+    // The primary inbound keeps the tag "tun-in", so routing and DNS-hijack rules apply unchanged.
 
     const fullConfig = {
         log: { 
@@ -2188,7 +2195,7 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
                     "routeOnly": settings.routeOnly
                 }
             },
-            useBpf ? {
+            useFlowSocks ? {
                 "tag": "tun-in",
                 "port": 809,
                 "listen": "127.17.1.3",
@@ -2196,7 +2203,29 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
                 "settings": {
                     "auth": "password",
                     "udp": true,
-                    "accounts": [{ "user": "__asterisk_flow_v1", "pass": _bpfFlowToken(settings) }]
+                    "accounts": [
+                        { "user": "__asterisk_flow_v1", "pass": _bpfFlowToken(settings) },
+                        ...(useTun2Socks ? [{ "user": "__mv_engine", "pass": "tun2socks" }] : [])
+                    ]
+                },
+                "sniffing": {
+                    "enabled": settings.sniffing,
+                    "destOverride": sniffDestOverride,
+                    "routeOnly": settings.routeOnly
+                }
+            } : useTproxy ? {
+                "tag": "tun-in",
+                "port": 812,
+                "listen": "127.0.0.1",
+                "protocol": "dokodemo-door",
+                "settings": {
+                    "network": "tcp,udp",
+                    "followRedirect": true
+                },
+                "streamSettings": {
+                    "sockopt": {
+                        "tproxy": "tproxy"
+                    }
                 },
                 "sniffing": {
                     "enabled": settings.sniffing,
@@ -2204,7 +2233,7 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
                     "routeOnly": settings.routeOnly
                 }
             } : {
-                // Real device-wide traffic path (replaces hev-socks5-tunnel).
+                // Real device-wide traffic path (default TUN engine).
                 // openxtun opens xraytun0 and hands the fd to xray via
                 // XRAY_TUN_FD; addr/mtu/up/default-route on that interface
                 // are managed by service.sh (configure_tun_iface), so no
@@ -2221,6 +2250,29 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
                     "routeOnly": settings.routeOnly
                 }
             },
+            ...(hasTproxy6 ? [{
+                "tag": "tproxy6-in",
+                "port": 812,
+                "listen": "::1",
+                "protocol": "dokodemo-door",
+                "settings": {
+                    "network": "tcp,udp",
+                    "followRedirect": true
+                },
+                "streamSettings": {
+                    "sockopt": {
+                        "tproxy": "tproxy",
+                        "customSockopt": [
+                            { "level": "41", "opt": "75", "value": "1", "type": "int" }
+                        ]
+                    }
+                },
+                "sniffing": {
+                    "enabled": settings.sniffing,
+                    "destOverride": sniffDestOverride,
+                    "routeOnly": settings.routeOnly
+                }
+            }] : []),
             ...(useBpf ? [
                 {
                     "tag": "dot-in",
@@ -2363,6 +2415,7 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
                     "inboundTag": [
                         "socks-test-in",
                         "tun-in",
+                        ...(hasTproxy6 ? ["tproxy6-in"] : []),
                         ...(useBpf ? ["dot-in"] : []),
                         ...(exposeSocksOn ? [EXPOSE_SOCKS_TAG] : []),
                     ],
@@ -2385,8 +2438,8 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
         });
     }
 
-    // bpf2socks hooks IPv6 even when it is switched off (the tun engine drops it in the firewall instead).
-    if (useBpf && settings.enableIPv6 !== true) {
+    // Flow-SOCKS engines (bpf2socks / tun2socks) enforce IPv6 blocking at Xray routing as well.
+    if (useFlowSocks && settings.enableIPv6 !== true) {
         fullConfig.routing.rules.unshift({ "type": "field", "inboundTag": ["tun-in"], "ip": ["::/0"], "outboundTag": "block" });
     }
 

@@ -21,6 +21,7 @@
 
 extern char **environ;
 static pid_t g_xray;
+static mv_engine_t g_engine = MV_ENGINE_TUN;
 
 static void bin(char *out, size_t n, const char *name) { snprintf(out, n, "%s/bin/%s", g_moddir, name); }
 
@@ -280,8 +281,8 @@ static pid_t spawn_xray(int *dns_fd_out)
         if (mv_xray_verify(xray, resolved, sizeof resolved, why, sizeof why) != 0) { log_msg("%s", why); return -1; }
     }
     u_ov_path(cfg, sizeof cfg, CONFIG_NAME, DATADIR "/" CONFIG_NAME);   /* override session first */
-    char token[33];
-    bool use_tun = !bpf_config_token(token);
+    mv_engine_t eng = active_root_engine(NULL);
+    bool use_tun = (eng == MV_ENGINE_TUN);
     int tun = use_tun ? open_tun_retry() : -1;
     if (use_tun && tun < 0) return -1;
     int cfgfd = config_to_fd(cfg);
@@ -316,7 +317,7 @@ static pid_t spawn_xray(int *dns_fd_out)
     mv_priv pv;
     /* bpf2socks forces every UDP :53 packet into the bridge BEFORE its uid bypass, so xray's own lookups (localdns)
      * would loop back into xray. Only its gid bypass runs earlier: share the bridge's gid in that engine. */
-    gid_t xgid = use_tun ? MV_XRAY_GID : MV_XRAY_UID;
+    gid_t xgid = (eng == MV_ENGINE_BPF2SOCKS) ? MV_XRAY_UID : MV_XRAY_GID;
     bool drop = mv_priv_prepare(&pv, MV_XRAY_UID, xgid) == 0;
     if (!drop) log_msg("no ambient capabilities on this kernel (%s): xray keeps running as root", strerror(errno));
 
@@ -441,18 +442,19 @@ int start_xray(void)
     if (proc_running("xray")) { log_msg("xray already running (pid %d)", (int)g_xray); return 0; }
     if (!config_ok()) { log_msg("refusing to start: %s missing or empty", CONFIG_NAME); return -1; }
     xlog_flush();
+    mv_engine_t eng = active_root_engine(NULL);
     int dns_fd = -1;
     g_xray = spawn_xray(&dns_fd);
     if (g_xray <= 0) { g_xray = 0; sysdns_detach(true); return -1; }
     sysdns_attach(dns_fd);
     u_writef(PIDFILE, "%d\n", (int)g_xray);
-    log_msg("xray (tun=%s) started with pid %d", TUN_NAME, (int)g_xray);
-    char token[33];
-    if (apply_routing_rules() != 0 && bpf_config_token(token)) {
+    log_msg("xray (engine=%s) started with pid %d", root_engine_name(eng), (int)g_xray);
+    if (apply_routing_rules() != 0 && eng != MV_ENGINE_TUN) {
         /* nothing would capture traffic: do not report "running" */
         stop_xray();
         return -1;
     }
+    g_engine = eng;
     /* upstream setting is saved with settings that force a full restart and
      * the monitor only reacts to route events: re-pin the uid rule here */
     refresh_uid_rule();
@@ -471,6 +473,7 @@ int stop_xray(void)
     sysdns_detach(true);
     unlink(PIDFILE);
     g_xray = 0;
+    g_engine = MV_ENGINE_TUN;
     enabled_set(false);
     log_msg("xray stopped");
     notify_app_state();
@@ -480,23 +483,24 @@ int stop_xray(void)
 }
 
 /* Swap the process for a fresh one on the new config WITHOUT touching
- * firewall/policy routing (only the tun device is recreated). */
+ * firewall/policy routing when the root engine stays the same. */
 int restart_xray(void)
 {
     if (!config_ok()) { log_msg("refusing to reload: %s missing or empty", CONFIG_NAME); return -1; }
     char token[33];
-    bool bpf = bpf_config_token(token), was_bpf = proc_pid("bpf2socks") != 0;
-    if (bpf != was_bpf) {                       /* the engine changed: nothing of the old firewall can be kept */
+    mv_engine_t eng = active_root_engine(token);
+    bool helper_missing = (eng == MV_ENGINE_BPF2SOCKS && !proc_running("bpf2socks")) ||
+                          (eng == MV_ENGINE_TUN2SOCKS && !proc_running("hevtun"));
+    if (eng != g_engine || helper_missing) {    /* the engine changed: nothing of the old firewall can be kept */
         hold_traffic();
         stop_xray();
         int r = start_xray();
         release_traffic();
         return r;
     }
-    if (!bpf) {
-        root_direct_window(true);               /* uid 0 (dnsjson) keeps the real network while the tun is down */
-        install_tun_blackhole();                /* fail closed for everyone else while the tun is gone */
-    }
+    bool has_mark_chain = (eng != MV_ENGINE_BPF2SOCKS);
+    if (has_mark_chain) root_direct_window(true);       /* uid 0 (dnsjson) keeps the real network during reload */
+    if (eng == MV_ENGINE_TUN) install_tun_blackhole();  /* fail closed for everyone else while xraytun0 is gone */
     kill_tracked_xray();
     kill_stale_pidfile();
     sysdns_detach(false);
@@ -504,15 +508,28 @@ int restart_xray(void)
     xlog_flush();
     int dns_fd = -1;
     g_xray = spawn_xray(&dns_fd);
-    if (g_xray <= 0) { g_xray = 0; sysdns_detach(true); if (!bpf) root_direct_window(false); return -1; }
+    if (g_xray <= 0) { g_xray = 0; sysdns_detach(true); if (has_mark_chain) root_direct_window(false); return -1; }
     sysdns_attach(dns_fd);
     u_writef(PIDFILE, "%d\n", (int)g_xray);
-    log_msg("xray reloaded with pid %d (tun=%s re-created, firewall/ip-rule left untouched)", (int)g_xray, TUN_NAME);
+    log_msg("xray reloaded with pid %d (engine=%s, firewall/ip-rule left untouched)", (int)g_xray, root_engine_name(eng));
     int rc = 0;
-    if (!bpf) {
+    if (eng == MV_ENGINE_TUN) {
         rc = configure_tun_iface();
-        root_direct_window(false);              /* tun is back: uid 0 returns to normal routing */
-    } else if (!bpf_running_with(token)) rc = apply_routing_rules() ? -1 : 0;
+        root_direct_window(false);
+    } else if (eng == MV_ENGINE_TPROXY) {
+        root_direct_window(false);
+    } else if (eng == MV_ENGINE_TUN2SOCKS) {
+        char mv[16]; int mtu = 1350;
+        if (settings_query("mtu", mv, sizeof mv) && mv[0]) mtu = atoi(mv);
+        if (mtu < 1280 || mtu > 9000) mtu = 1350;
+        bool ipv6 = settings_is_true("enableIPv6");
+        if (!hevtun_running_with(token, mtu, ipv6)) {
+            rc = (hevtun_start(token, mtu, ipv6) == 0 && configure_tun_iface() == 0) ? 0 : -1;
+        }
+        root_direct_window(false);
+    } else if (!bpf_running_with(token)) {
+        rc = apply_routing_rules() ? -1 : 0;
+    }
     if (rc < 0) return -1;
     enabled_set(true);
     return 0;

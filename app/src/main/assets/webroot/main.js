@@ -726,13 +726,18 @@ function validateCustomConfig(text) {
     }
 
     const tunIn = inbounds.find(i => i && i.protocol === 'tun');
-    if (!tunIn) {
+    const flowIn = !MV_NONROOT && inbounds.find(i => i && i.protocol === 'socks' &&
+        Array.isArray(i.settings?.accounts) && i.settings.accounts.some(a => a && a.user === '__asterisk_flow_v1'));
+    const tproxyIn = !MV_NONROOT && inbounds.find(i => i && i.protocol === 'dokodemo-door' &&
+        i.streamSettings?.sockopt?.tproxy === 'tproxy');
+    const mainIn = tunIn || flowIn || tproxyIn;
+    if (!mainIn) {
         return { ok: false, error: t('pro_err_no_tun'), warnings };
     }
-    if ((tunIn.settings?.name || '') !== 'xraytun0') {
+    if (tunIn && (tunIn.settings?.name || '') !== 'xraytun0') {
         return { ok: false, error: t('pro_err_tun_name'), warnings };
     }
-    if (tunIn.tag !== 'tun-in') warnings.push(t('pro_warn_tun_tag'));
+    if (mainIn.tag !== 'tun-in') warnings.push(t('pro_warn_tun_tag'));
 
     // There is no fwmark any more: xray runs as its own uid (999909999), which the tun rules always bypass.
     // A sockopt.mark = 255 left over from a config.v3.json would send the socket to netId 255 (no such network),
@@ -5035,7 +5040,7 @@ function bindSettingsToFormView() {
     document.getElementById('set-networkmode').value = advSettings.networkMode ?? 0;
     refreshUpstreamIfaceOptions(advSettings.upstreamIface);
     document.getElementById('set-allowtether').checked = advSettings.allowTether !== false;
-    document.getElementById('set-rootengine').value = advSettings.rootEngine === 'bpf2socks' ? 'bpf2socks' : 'tun';
+    document.getElementById('set-rootengine').value = ['tun', 'tproxy', 'tun2socks', 'bpf2socks'].includes(advSettings.rootEngine) ? advSettings.rootEngine : 'tun';
     document.getElementById('set-bypassvpn').checked = advSettings.bypassVpnService !== false;
     migrateLanBypassSetting();
     renderLanBypassList();
@@ -5134,7 +5139,10 @@ function saveNetworkSettingsForm() {
     advSettings.enableIPv6 = document.getElementById('set-enableipv6').checked;
     advSettings.enableIPv6ULA = document.getElementById('set-enableipv6ula').checked;
     advSettings.allowTether = document.getElementById('set-allowtether').checked;
-    advSettings.rootEngine = document.getElementById('set-rootengine').value;
+    {
+        const re = document.getElementById('set-rootengine').value;
+        advSettings.rootEngine = ['tun', 'tproxy', 'tun2socks', 'bpf2socks'].includes(re) ? re : 'tun';
+    }
     advSettings.bypassVpnService = document.getElementById('set-bypassvpn').checked;
     advSettings.lanProxyCidrs = collectLanProxyCidrs();
     delete advSettings.includeLan;

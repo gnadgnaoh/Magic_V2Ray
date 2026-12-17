@@ -44,10 +44,19 @@ void apps_monitor_start(void);
 void apps_monitor_stop(void);
 long self_app_uid(int tries);          /* uid of the Magic V2Ray app, -1 if unknown */
 
-/* bpf.c - the "bpf2socks" root engine */
+/* Root engine selection (detected from the active Xray config, see bpf.c) */
+typedef enum {
+    MV_ENGINE_TUN = 0,       /* default: kernel TUN (xraytun0) read directly by xray tun-in */
+    MV_ENGINE_TPROXY,        /* Netfilter xt_TPROXY + policy route -> xray dokodemo-door */
+    MV_ENGINE_TUN2SOCKS,     /* kernel TUN (xraytun0) -> hev-socks5-tunnel -> xray flow SOCKS */
+    MV_ENGINE_BPF2SOCKS,     /* cgroup/tc eBPF -> bpf2socks -> xray flow SOCKS */
+} mv_engine_t;
+
+/* bpf.c / hevtun.c / routing.c - root engines */
 #define BPF_SOCKS_PORT 809          /* xray's flow-metadata inbound on TUN_ADDR (helper.js) */
 #define BPF_DOT_PORT   810          /* xray's dokodemo-door DoT inbound on 127.0.0.1 (helper.js "dot-in") */
 #define BPF_DNS_PORT   811          /* xray's dokodemo-door DNS inbound on 127.0.0.1 (helper.js "netd-dns-in") */
+#define TPROXY_PORT    812          /* xray's dokodemo-door TPROXY inbound on 127.0.0.1 / ::1 (helper.js) */
 #define BPF_PIN_DIR    "/sys/fs/bpf/magicv2ray"   /* bpf2socks' pinned objects (the tc programs for tether.c too) */
 typedef struct {
     const char *const *ifaces; int n_ifaces;           /* outgoing interfaces left alone */
@@ -56,10 +65,15 @@ typedef struct {
     const char *const *hotspot; int n_hotspot;         /* hotspotInterfaces: the bridge probes tc support when non-empty */
     bool ipv6;                                         /* "Enable IPv6"; off = IPv6 connects fail at once (see bpf.c) */
 } bpf_policy;
+mv_engine_t active_root_engine(char token_out[33]);    /* inspects active config; fills token_out for flow engines */
+const char *root_engine_name(mv_engine_t e);
 bool bpf_config_token(char out[33]);                   /* true: the active config wants bpf2socks */
 bool bpf_running_with(const char *token);
 int  bpf_start(const char *token, const bpf_policy *p);
 void bpf_stop(void);
+bool hevtun_running_with(const char *token, int mtu, bool ipv6);
+int  hevtun_start(const char *token, int mtu, bool ipv6);
+void hevtun_stop(void);
 int  exclude_uids(uint32_t *out, int max);             /* exclude.c */
 
 /* tether.c - hotspot clients under the bpf2socks engine: tc filters, reply routes, forward guard */

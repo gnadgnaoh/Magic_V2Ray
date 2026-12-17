@@ -4,6 +4,10 @@
 /module/bin/*/xhuskydg_helper
 /module/bin/*/xhuskydg_helper.version
 /module/bin/*/busybox
+/module/bin/*/busybox.version
+/module/bin/*/bpf2socks
+/module/bin/*/hev-socks5-tunnel
+/module/bin/*/hev-socks5-tunnel.version
 
 # Android app
 /app/src/main/jniLibs/
@@ -21,3 +25,4 @@ MV2R_KEYSTORE.env
 /native/curl/.deps/
 /native/curl/.build/
 native/.build-busybox/
+native/.build-hevtun/

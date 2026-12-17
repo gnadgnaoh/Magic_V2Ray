@@ -601,5 +601,6 @@ const ABOUT_LINKS = {
     xray: "https://github.com/XTLS/Xray-core",
     openxtun: "https://github.com/vincentng295/openxtun",
     curl: "https://github.com/vvb2060/curl-android",
-    bpf2socks: "https://github.com/Asterisk4Magisk/bpf2socks"
+    bpf2socks: "https://github.com/Asterisk4Magisk/bpf2socks",
+    hevtun: "https://github.com/heiher/hev-socks5-tunnel"
 };

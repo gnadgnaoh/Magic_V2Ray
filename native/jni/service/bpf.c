@@ -25,27 +25,74 @@
 static char g_token[33];           /* token of the running bridge */
 static volatile int g_stopping;
 
-/* 32 lowercase hex digits of the flow account's password, from the config xray is about to run. */
-bool bpf_config_token(char out[33])
+const char *root_engine_name(mv_engine_t e)
 {
+    switch (e) {
+    case MV_ENGINE_TPROXY:    return "tproxy";
+    case MV_ENGINE_TUN2SOCKS: return "tun2socks";
+    case MV_ENGINE_BPF2SOCKS: return "bpf2socks";
+    default:                  return "tun";
+    }
+}
+
+static bool has_tproxy_sockopt(const char *s)
+{
+    if (strstr(s, "\"xraytun0\"")) return false;
+    for (const char *p = s; (p = strstr(p, "\"tproxy\"")); p += 8) {
+        const char *q = p + 8;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q != ':') continue;
+        q++;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (!strncmp(q, "\"tproxy\"", 8)) return true;
+    }
+    return false;
+}
+
+static bool has_tun2socks_marker(const char *s)
+{
+    const char *p = strstr(s, "\"__mv_engine\"");
+    if (!p) return false;
+    p = strstr(p, "\"pass\"");
+    if (!p) return false;
+    p = strchr(p + 6, ':');
+    if (!p) return false;
+    p = strchr(p, '"');
+    return p && !strncmp(p + 1, "tun2socks\"", 10);
+}
+
+/* Inspects the active Xray config to determine which root engine runs it.
+ * For flow-metadata engines (bpf2socks / tun2socks), fills token_out (when non-NULL)
+ * with the 32 lowercase hex digits of the "__asterisk_flow_v1" account password. */
+mv_engine_t active_root_engine(char token_out[33])
+{
+    if (token_out) token_out[0] = 0;
     char path[300];
     u_ov_path(path, sizeof path, CONFIG_NAME, DATADIR "/" CONFIG_NAME);
     size_t cap = 4 << 20;
     char *s = malloc(cap);
-    if (!s) return false;
+    if (!s) return MV_ENGINE_TUN;
     int n = u_read(path, s, cap - 1);
-    bool ok = false;
+    mv_engine_t eng = MV_ENGINE_TUN;
     if (n > 0) {
         s[n] = 0;
         char *p = strstr(s, "\"__asterisk_flow_v1\"");
         if (p && (p = strstr(p, "\"pass\"")) && (p = strchr(p + 6, ':')) && (p = strchr(p, '"')) &&
             strspn(p + 1, "0123456789abcdef") == 32 && p[33] == '"') {
-            memcpy(out, p + 1, 32); out[32] = 0;
-            ok = true;
+            if (token_out) { memcpy(token_out, p + 1, 32); token_out[32] = 0; }
+            eng = has_tun2socks_marker(s) ? MV_ENGINE_TUN2SOCKS : MV_ENGINE_BPF2SOCKS;
+        } else if (has_tproxy_sockopt(s)) {
+            eng = MV_ENGINE_TPROXY;
         }
     }
     free(s);
-    return ok;
+    return eng;
+}
+
+/* 32 lowercase hex digits of the flow account's password, when the active config wants bpf2socks. */
+bool bpf_config_token(char out[33])
+{
+    return active_root_engine(out) == MV_ENGINE_BPF2SOCKS;
 }
 
 /* The connect6 hook rewrites destinations to addresses in the token prefix. Unlike 127.0.0.0/8 for IPv4, nothing

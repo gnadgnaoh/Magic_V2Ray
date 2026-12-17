@@ -190,7 +190,7 @@ struct xchain {
     uint32_t first_off;
 };
 
-typedef struct { ipt_spec s; char in_if[24], out_if[24], src[64], dst[64], jump[32], dnat[48], mac[20]; } spec_store;
+typedef struct { ipt_spec s; char in_if[24], out_if[24], src[64], dst[64], jump[32], dnat[48], mac[20], tproxy_ip[48]; } spec_store;
 enum { OP_NEW, OP_FLUSH, OP_DEL_CHAIN, OP_APPEND, OP_INSERT, OP_DELETE, OP_ZERO, OP_ZERO_SRC, OP_ZERO_DST, OP_DEL_MAC, OP_PURGE_SRC, OP_PURGE_DST,
        OP_DEDUP_CHAIN, OP_DEDUP_RULE };
 struct op { int kind; char chain[32]; int pos; spec_store sp; };
@@ -714,6 +714,16 @@ static int build_rule(ipt_tx *t, const ipt_spec *s, xrule *out)
             d.r.min = d.r.max = htons(s->redir_port);
         }
         rc = add_target(&b, "REDIRECT", 0, &d, sizeof d); break; }
+    case MVT_TPROXY: {
+        /* struct xt_tproxy_target_info_v1 (Linux >= 2.6.37, v4 + v6, mangle PREROUTING) */
+        if ((s->proto != IPPROTO_TCP && s->proto != IPPROTO_UDP) || !s->tproxy_port) { rc = -EINVAL; goto fail; }
+        struct { uint32_t mark_mask, mark_value; uint8_t laddr[16]; uint16_t lport, pad; } d;
+        memset(&d, 0, sizeof d);
+        d.mark_value = s->tproxy_mark;
+        d.mark_mask = s->tproxy_mask ? s->tproxy_mask : (s->tproxy_mark ? 0xffffffffu : 0);
+        if (s->tproxy_ip && inet_pton(f->family, s->tproxy_ip, d.laddr) != 1) { rc = -EINVAL; goto fail; }
+        d.lport = htons(s->tproxy_port);
+        rc = add_target(&b, "TPROXY", 1, &d, sizeof d); break; }
     default: rc = -EINVAL;
     }
     if (rc < 0) goto fail;
@@ -946,7 +956,7 @@ static void sp_copy(spec_store *d, const ipt_spec *s)
 {
     d->s = *s;
 #define CP(field, buf) do { if (s->field) { snprintf(d->buf, sizeof d->buf, "%s", s->field); d->s.field = d->buf; } } while (0)
-    CP(in_if, in_if); CP(out_if, out_if); CP(src, src); CP(dst, dst); CP(jump_chain, jump); CP(dnat_to, dnat); CP(mac, mac);
+    CP(in_if, in_if); CP(out_if, out_if); CP(src, src); CP(dst, dst); CP(jump_chain, jump); CP(dnat_to, dnat); CP(mac, mac); CP(tproxy_ip, tproxy_ip);
 #undef CP
 }
 
@@ -961,6 +971,7 @@ static void sp_fix(spec_store *d)
     if (d->s.jump_chain) d->s.jump_chain = d->jump;
     if (d->s.dnat_to) d->s.dnat_to = d->dnat;
     if (d->s.mac) d->s.mac = d->mac;
+    if (d->s.tproxy_ip) d->s.tproxy_ip = d->tproxy_ip;
 }
 
 static int run_op(ipt_tx *t, const struct op *o)

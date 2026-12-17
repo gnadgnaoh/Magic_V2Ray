@@ -10,6 +10,7 @@
 
 typedef enum { MVT_ACCEPT = 1, MVT_DROP, MVT_RETURN, MVT_JUMP, MVT_MARK, MVT_REJECT,
                MVT_TCPMSS, MVT_DNAT, MVT_REDIRECT /* IPv4 nat only */,
+               MVT_TPROXY /* mangle PREROUTING only, rev 1 (v4 + v6) */,
                MVT_COUNT /* no target: counter-only rule, the packet keeps walking the chain */ } mv_target_t;
 enum { MVR_DEFAULT = 0, MVR_TCP_RESET, MVR_6_NO_ROUTE };
 
@@ -34,6 +35,9 @@ typedef struct ipt_spec {
     uint16_t mss;                        /* MVT_TCPMSS */
     const char *dnat_to;                 /* MVT_DNAT, IPv4 address */
     uint16_t redir_port;                 /* MVT_REDIRECT: --to-ports N (0 = keep original port) */
+    uint16_t tproxy_port;                /* MVT_TPROXY: --on-port N (required, > 0) */
+    const char *tproxy_ip;               /* MVT_TPROXY: --on-ip addr (NULL = 0.0.0.0 / ::) */
+    uint32_t tproxy_mark, tproxy_mask;   /* MVT_TPROXY: --tproxy-mark value[/mask] (mask 0 => 0xffffffff when value != 0) */
 } ipt_spec;
 
 #define IPT_SPEC(...) ((ipt_spec){ .dport_lo = -1, .dport_hi = -1, .sport_lo = -1, .sport_hi = -1, .tcp_flags_mask = -1, \
