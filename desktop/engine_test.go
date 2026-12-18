@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -19,7 +20,7 @@ func TestEngineStartImmediateExitNoDeadlock(t *testing.T) {
 
 	tmp := t.TempDir()
 	dataDir = tmp
-	if err := os.WriteFile(filepath.Join(tmp, "config.v3.json"), []byte(`{"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}]}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(tmp, "config.v3.json"), []byte(`{"inbounds":[{"tag":"tun-in","protocol":"tun"}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if runtime.GOOS == "windows" {
@@ -45,6 +46,9 @@ func TestEngineStartImmediateExitNoDeadlock(t *testing.T) {
 	case err := <-done:
 		if err == nil {
 			t.Fatal("expected immediate-exit error, got nil")
+		}
+		if !strings.Contains(err.Error(), "xray exited") {
+			t.Fatalf("expected 'xray exited' error, got %v", err)
 		}
 		if st := eng.status(); st != "crashed" {
 			t.Fatalf("expected status 'crashed', got %q", st)
