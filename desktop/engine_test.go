@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -24,7 +25,14 @@ func TestEngineStartImmediateExitNoDeadlock(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		xrayBin = "cmd.exe"
 	} else {
-		xrayBin = "/bin/false"
+		p, err := exec.LookPath("false")
+		if err != nil {
+			p, err = exec.LookPath("sh")
+		}
+		if err != nil {
+			t.Skip("no immediate-exit binary on PATH")
+		}
+		xrayBin = p
 	}
 
 	eng := &engine{state: "stopped"}
