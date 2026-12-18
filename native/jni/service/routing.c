@@ -67,9 +67,13 @@ static const char *LAN_V6[] = { "::1/128", "::ffff:0:0/96", "64:ff9b::/96", "100
 #define ALWAYS_V6 "::1/128"
 
 static const struct { uint32_t lo, hi; } UID_LIST[] = { { 0, 2147483647u } };
-/* never sent into the tun: 1001 (radio). xray itself (MV_XRAY_UID) is RETURNed at the very head of XRAY_MARK
- * (XRAY_SELF), before the DNS capture, because it is what makes xray bypass the tun (there is no fwmark). */
-static const uint32_t UID_EXCLUDE[] = { 1001 };
+/* never sent into the tun: 1001 (radio/IMS) and 1029 (464xlat clatd); 1052 (tethering dnsmasq) is also excluded
+ * when allowTether is off. xray itself (MV_XRAY_UID) is RETURNed at the very head of XRAY_MARK (XRAY_SELF),
+ * before CONNMARK and DNS capture, because it is what makes xray bypass the tun (there is no fwmark). */
+#define AID_RADIO_UID  1001u
+#define AID_CLAT_UID   1029u
+#define AID_TETHER_DNS 1052u
+static const uint32_t UID_EXCLUDE[] = { AID_RADIO_UID, AID_CLAT_UID };
 #define XRAY_SELF     SPEC(.owner = true, .uid_lo = MV_XRAY_UID, .uid_hi = MV_XRAY_UID, .target = MVT_RETURN)
 #define XRAY_SELF_GID SPEC(.gid_owner = true, .gid_lo = MV_XRAY_UID, .gid_hi = MV_XRAY_UID, .target = MVT_RETURN)
 /* apps start at 10000 (AID_APP_START). MV_XRAY_UID is far above that range: it is carved out of the REJECT below
@@ -257,11 +261,11 @@ void install_tun_blackhole(void)
 int configure_tun_iface(void)
 {
     int retry;
-    for (retry = 0; retry < 20; retry++) {
+    for (retry = 0; retry < 400; retry++) {
         if (if_nametoindex(TUN_NAME)) break;
-        u_msleep(500);
+        u_msleep(25);
     }
-    if (retry == 20) { log_msg("error: %s did not appear after 20 retries, abort", TUN_NAME); return -1; }
+    if (retry == 400) { log_msg("error: %s did not appear after 10s, abort", TUN_NAME); return -1; }
     bool v6 = settings_is_true("enableIPv6");
 
     if (access("/proc/sys/net/ipv4/conf/" TUN_NAME "/rp_filter", F_OK) == 0)
@@ -395,73 +399,129 @@ void webui_rules_sync(void)
 
 /* ---------------------------------------------------------- XRAY_MARK build */
 
-static void mark_uid(ipt_tx *t, const char *oif)
+/* Mark only TCP, UDP and ICMP/ICMPv6 so raw IPsec ESP (proto 50) / AH (proto 51) VoWiFi packets never enter xraytun0. */
+static void mark_uid(ipt_tx *t, const char *chain, bool v6, const char *oif)
 {
-    for (size_t i = 0; i < sizeof UID_LIST / sizeof *UID_LIST; i++)
-        NOP(ipt_append(t, "XRAY_MARK", &SPEC(.out_if = oif, .owner = true, .uid_lo = UID_LIST[i].lo,
-                                             .uid_hi = UID_LIST[i].hi, .target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
+    const int protos[3] = { IPPROTO_TCP, IPPROTO_UDP, v6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP };
+    for (int p = 0; p < 3; p++) {
+        for (size_t i = 0; i < sizeof UID_LIST / sizeof *UID_LIST; i++)
+            NOP(ipt_append(t, chain, &SPEC(.out_if = oif, .proto = protos[p], .owner = true,
+                                           .uid_lo = UID_LIST[i].lo, .uid_hi = UID_LIST[i].hi,
+                                           .target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
+    }
 }
 
-/* Proxying chain, shared by IPv4 and IPv6-enabled (the shell duplicated it). */
+/* Proxying chain, shared by IPv4 and IPv6-enabled. Uses a 1-bit CONNMARK O(1) fast path (when supported by the
+ * kernel) so established flows stop after 2 rules in XRAY_MARK instead of walking the full XRAY_CLS classifier. */
 static void build_xray_mark(ipt_tx *t, bool v6, const cfg_t *c)
 {
     const char *always = v6 ? ALWAYS_V6 : ALWAYS_V4;
     const char *const *skip = v6 ? c->skip6 : c->skip4; int ns = v6 ? c->n6 : c->n4;
+    bool cm = ipt_probe_target(v6 ? AF_INET6 : AF_INET, "CONNMARK", 1, 1) >= 0;
+
     NOP(ipt_new_chain(t, "XRAY_EXCLUDE_APP"));              /* make sure the jump target exists */
     NOP(ipt_new_chain(t, "XRAY_MARK"));
-    NOP(ipt_append(t, "XRAY_MARK", &SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_EXCLUDE_APP")));
-    NOP(ipt_append(t, "XRAY_MARK", &XRAY_SELF));      /* xray bypasses the tun by its uid: before the DNS capture */
-    NOP(ipt_append(t, "XRAY_MARK", &XRAY_SELF_GID));  /* fallback for kernels < 4.3 without ambient capabilities */
-    for (int i = 0; i < c->nb; i++) NOP(ipt_append(t, "XRAY_MARK", &SPEC(.out_if = c->bypass[i], .target = MVT_RETURN)));
+    NOP(ipt_flush_chain(t, "XRAY_MARK"));
+    NOP(ipt_new_chain(t, "XRAY_CLS"));
+    NOP(ipt_flush_chain(t, "XRAY_CLS"));
+
+    /* 1. Xray self bypass sits at the very top (ahead of CONNMARK restore). */
+    NOP(ipt_append(t, "XRAY_MARK", &XRAY_SELF));
+    NOP(ipt_append(t, "XRAY_MARK", &XRAY_SELF_GID));
+    if (cm) {
+        NOP(ipt_append(t, "XRAY_MARK", &SPEC(.mark_match = true, .mark_inv = true, .mark_val = PROXY_MARK, .mark_mask = PROXY_MARK,
+                                             .target = MVT_CONNMARK, .cm_mode = MV_CM_RESTORE,
+                                             .cm_ctmask = PROXY_MARK, .cm_nfmask = PROXY_MARK)));
+        NOP(ipt_append(t, "XRAY_MARK", &SPEC(.mark_match = true, .mark_val = PROXY_MARK, .mark_mask = PROXY_MARK,
+                                             .target = MVT_RETURN)));
+    }
+    NOP(ipt_append(t, "XRAY_MARK", &SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_CLS")));
+    if (cm) {
+        NOP(ipt_append(t, "XRAY_MARK", &SPEC(.mark_match = true, .mark_val = PROXY_MARK, .mark_mask = PROXY_MARK,
+                                             .target = MVT_CONNMARK, .cm_mode = MV_CM_SAVE,
+                                             .cm_ctmask = PROXY_MARK, .cm_nfmask = PROXY_MARK)));
+    }
+
+    /* 2. Classifier for new / uncached packets (XRAY_CLS). */
+    NOP(ipt_append(t, "XRAY_CLS", &SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_EXCLUDE_APP")));
+    NOP(ipt_append(t, "XRAY_CLS", &SPEC(.out_if = "lo", .target = MVT_RETURN)));
+    NOP(ipt_append(t, "XRAY_CLS", &SPEC(.out_if = "ipsec+", .target = MVT_RETURN)));
+    NOP(ipt_append(t, "XRAY_CLS", &SPEC(.out_if = "v4-ipsec+", .target = MVT_RETURN)));
+    for (int i = 0; i < c->nb; i++) NOP(ipt_append(t, "XRAY_CLS", &SPEC(.out_if = c->bypass[i], .target = MVT_RETURN)));
     /* networkMode interface bypass BEFORE DNS capture so non-proxied networks keep their native DNS */
     if (c->mode == 1) {
-        for (int i = 0; i < N_MOBILE_IF; i++) NOP(ipt_append(t, "XRAY_MARK", &SPEC(.out_if = MOBILE_IF[i], .target = MVT_RETURN)));
+        for (int i = 0; i < N_MOBILE_IF; i++) NOP(ipt_append(t, "XRAY_CLS", &SPEC(.out_if = MOBILE_IF[i], .target = MVT_RETURN)));
     }
-    /* DNS capture: every local UDP/TCP 53 packet goes into the tun, except to loopback resolvers */
+    /* Radio/IMS (1001), 464xlat clatd (1029), tethering dnsmasq (1052 when tether off), and VoWiFi IKEv2/NAT-T (:500/:4500)
+     * return BEFORE DNS :53 capture so carrier IMS/VoWiFi and CLAT never enter xraytun0. */
+    for (size_t i = 0; i < sizeof UID_EXCLUDE / sizeof *UID_EXCLUDE; i++)
+        NOP(ipt_append(t, "XRAY_CLS", &SPEC(.owner = true, .uid_lo = UID_EXCLUDE[i], .uid_hi = UID_EXCLUDE[i], .target = MVT_RETURN)));
+    if (!c->tether)
+        NOP(ipt_append(t, "XRAY_CLS", &SPEC(.owner = true, .uid_lo = AID_TETHER_DNS, .uid_hi = AID_TETHER_DNS, .target = MVT_RETURN)));
+    NOP(ipt_append(t, "XRAY_CLS", &SPEC(.proto = IPPROTO_UDP, .dport_lo = 500, .target = MVT_RETURN)));
+    NOP(ipt_append(t, "XRAY_CLS", &SPEC(.proto = IPPROTO_UDP, .dport_lo = 4500, .target = MVT_RETURN)));
+
+    /* DNS capture: every remaining local UDP/TCP 53 packet goes into the tun, except to loopback resolvers */
     static const int protos[2] = { IPPROTO_UDP, IPPROTO_TCP };
     for (int i = 0; i < 2; i++) {
         if (c->mode == 2) {
             for (int m = 0; m < N_MOBILE_IF; m++) {
-                NOP(ipt_append(t, "XRAY_MARK", &SPEC(.out_if = MOBILE_IF[m], .proto = protos[i], .dport_lo = 53, .dst = always, .dst_inv = true, .target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
-                NOP(ipt_append(t, "XRAY_MARK", &SPEC(.out_if = MOBILE_IF[m], .proto = protos[i], .dport_lo = 53, .dst = always, .dst_inv = true, .target = MVT_RETURN)));
+                NOP(ipt_append(t, "XRAY_CLS", &SPEC(.out_if = MOBILE_IF[m], .proto = protos[i], .dport_lo = 53, .dst = always, .dst_inv = true, .target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
+                NOP(ipt_append(t, "XRAY_CLS", &SPEC(.out_if = MOBILE_IF[m], .proto = protos[i], .dport_lo = 53, .dst = always, .dst_inv = true, .target = MVT_RETURN)));
             }
         } else {
-            NOP(ipt_append(t, "XRAY_MARK", &SPEC(.proto = protos[i], .dport_lo = 53, .dst = always, .dst_inv = true, .target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
-            NOP(ipt_append(t, "XRAY_MARK", &SPEC(.proto = protos[i], .dport_lo = 53, .dst = always, .dst_inv = true, .target = MVT_RETURN)));
+            NOP(ipt_append(t, "XRAY_CLS", &SPEC(.proto = protos[i], .dport_lo = 53, .dst = always, .dst_inv = true, .target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
+            NOP(ipt_append(t, "XRAY_CLS", &SPEC(.proto = protos[i], .dport_lo = 53, .dst = always, .dst_inv = true, .target = MVT_RETURN)));
         }
     }
-    for (int i = 0; i < ns; i++) NOP(ipt_append(t, "XRAY_MARK", &SPEC(.dst = skip[i], .target = MVT_RETURN)));
-    for (size_t i = 0; i < sizeof UID_EXCLUDE / sizeof *UID_EXCLUDE; i++)
-        NOP(ipt_append(t, "XRAY_MARK", &SPEC(.owner = true, .uid_lo = UID_EXCLUDE[i], .uid_hi = UID_EXCLUDE[i], .target = MVT_RETURN)));
+    for (int i = 0; i < ns; i++) NOP(ipt_append(t, "XRAY_CLS", &SPEC(.dst = skip[i], .target = MVT_RETURN)));
     if (c->mode == 1) {                  /* Wi-Fi/Ethernet only: mobile already returned above */
-        mark_uid(t, NULL);
+        mark_uid(t, "XRAY_CLS", v6, NULL);
     } else if (c->mode == 2) {           /* mobile only: mark only there, everything else falls through */
-        for (int i = 0; i < N_MOBILE_IF; i++) mark_uid(t, MOBILE_IF[i]);
-        NOP(ipt_append(t, "XRAY_MARK", &SPEC(.target = MVT_RETURN)));
-    } else mark_uid(t, NULL);
+        for (int i = 0; i < N_MOBILE_IF; i++) mark_uid(t, "XRAY_CLS", v6, MOBILE_IF[i]);
+        NOP(ipt_append(t, "XRAY_CLS", &SPEC(.target = MVT_RETURN)));
+    } else mark_uid(t, "XRAY_CLS", v6, NULL);
     NOP(ipt_append(t, "OUTPUT", &SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_MARK")));
 }
 
-/* IPv6 disabled: XRAY_MARK just drops local IPv6 (honouring networkMode), except uid 1001 (radio), as in IPv4. */
-static void build_v6_block(ipt_tx *t, const cfg_t *c)
+/* IPv6 disabled: reject non-system local IPv6 in filter/OUTPUT with ICMPv6 No Route (< 1 ms Happy Eyeballs
+ * fallback to IPv4 instead of 3-30 s TCP SYN hang on silent DROP), while preserving NDP/SLAAC (ICMPv6),
+ * loopback, link-local, multicast, VoWiFi/IMS (1001, ipsec+), 464xlat (1029), and Xray's own egress. */
+#define TUN_V6BLK_CHAIN "XRAY_V6BLK"
+static void build_v6_block_filter(ipt_tx *t, const cfg_t *c)
 {
     NOP(ipt_new_chain(t, "XRAY_EXCLUDE_APP"));
-    NOP(ipt_new_chain(t, "XRAY_MARK"));
-    NOP(ipt_append(t, "XRAY_MARK", &SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_EXCLUDE_APP")));
-    NOP(ipt_append(t, "XRAY_MARK", &XRAY_SELF));      /* xray bypasses the tun by its uid: before the DNS capture */
-    NOP(ipt_append(t, "XRAY_MARK", &XRAY_SELF_GID));
-    /* Same exemption as the IPv4 chain (build_xray_mark). The carrier's IMS bearer (VoLTE/SMS) is often IPv6-only, so
-     * dropping the radio uid here can leave the phone unable to re-register IMS after its PDN is rebuilt. */
+    NOP(ipt_new_chain(t, TUN_V6BLK_CHAIN));
+    NOP(ipt_flush_chain(t, TUN_V6BLK_CHAIN));
+    NOP(ipt_append(t, TUN_V6BLK_CHAIN, &XRAY_SELF));
+    NOP(ipt_append(t, TUN_V6BLK_CHAIN, &XRAY_SELF_GID));
+    NOP(ipt_append(t, TUN_V6BLK_CHAIN, &SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_EXCLUDE_APP")));
+    NOP(ipt_append(t, TUN_V6BLK_CHAIN, &SPEC(.out_if = "lo", .target = MVT_RETURN)));
+    NOP(ipt_append(t, TUN_V6BLK_CHAIN, &SPEC(.out_if = "ipsec+", .target = MVT_RETURN)));
+    NOP(ipt_append(t, TUN_V6BLK_CHAIN, &SPEC(.out_if = "v4-ipsec+", .target = MVT_RETURN)));
+    for (int i = 0; i < c->nb; i++)
+        NOP(ipt_append(t, TUN_V6BLK_CHAIN, &SPEC(.out_if = c->bypass[i], .target = MVT_RETURN)));
+    NOP(ipt_append(t, TUN_V6BLK_CHAIN, &SPEC(.dst = "::1/128", .target = MVT_RETURN)));
+    NOP(ipt_append(t, TUN_V6BLK_CHAIN, &SPEC(.dst = "fe80::/10", .target = MVT_RETURN)));
+    NOP(ipt_append(t, TUN_V6BLK_CHAIN, &SPEC(.dst = "ff00::/8", .target = MVT_RETURN)));
     for (size_t i = 0; i < sizeof UID_EXCLUDE / sizeof *UID_EXCLUDE; i++)
-        NOP(ipt_append(t, "XRAY_MARK", &SPEC(.owner = true, .uid_lo = UID_EXCLUDE[i], .uid_hi = UID_EXCLUDE[i], .target = MVT_RETURN)));
+        NOP(ipt_append(t, TUN_V6BLK_CHAIN, &SPEC(.owner = true, .uid_lo = UID_EXCLUDE[i], .uid_hi = UID_EXCLUDE[i], .target = MVT_RETURN)));
+    if (!c->tether)
+        NOP(ipt_append(t, TUN_V6BLK_CHAIN, &SPEC(.owner = true, .uid_lo = AID_TETHER_DNS, .uid_hi = AID_TETHER_DNS, .target = MVT_RETURN)));
+    NOP(ipt_append(t, TUN_V6BLK_CHAIN, &SPEC(.proto = IPPROTO_ICMPV6, .target = MVT_RETURN)));
     if (c->mode == 1) {
-        for (int i = 0; i < N_MOBILE_IF; i++) NOP(ipt_append(t, "XRAY_MARK", &SPEC(.out_if = MOBILE_IF[i], .target = MVT_RETURN)));
-        NOP(ipt_append(t, "XRAY_MARK", &SPEC(.target = MVT_DROP)));
+        for (int i = 0; i < N_MOBILE_IF; i++)
+            NOP(ipt_append(t, TUN_V6BLK_CHAIN, &SPEC(.out_if = MOBILE_IF[i], .target = MVT_RETURN)));
+        NOP(ipt_append(t, TUN_V6BLK_CHAIN, &SPEC(.target = MVT_REJECT, .reject_with = MVR_6_NO_ROUTE)));
     } else if (c->mode == 2) {
-        for (int i = 0; i < N_MOBILE_IF; i++) NOP(ipt_append(t, "XRAY_MARK", &SPEC(.out_if = MOBILE_IF[i], .target = MVT_DROP)));
-        NOP(ipt_append(t, "XRAY_MARK", &SPEC(.target = MVT_RETURN)));
-    } else NOP(ipt_append(t, "XRAY_MARK", &SPEC(.target = MVT_DROP)));
-    NOP(ipt_append(t, "OUTPUT", &SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_MARK")));
+        for (int i = 0; i < N_MOBILE_IF; i++)
+            NOP(ipt_append(t, TUN_V6BLK_CHAIN, &SPEC(.out_if = MOBILE_IF[i], .target = MVT_REJECT, .reject_with = MVR_6_NO_ROUTE)));
+    } else {
+        NOP(ipt_append(t, TUN_V6BLK_CHAIN, &SPEC(.target = MVT_REJECT, .reject_with = MVR_6_NO_ROUTE)));
+    }
+    ipt_spec jblk = SPEC(.target = MVT_JUMP, .jump_chain = TUN_V6BLK_CHAIN);
+    while (ipt_delete(t, "OUTPUT", &jblk) == 0) {}
+    NOP(ipt_append(t, "OUTPUT", &jblk));
 }
 
 static ipt_tx *begin(int fam, const char *table)
@@ -608,15 +668,22 @@ static void dns_nat_apply(const cfg_t *c, const char *const *ifaces, int n)
     if (!t) return;
     NOP(ipt_new_chain(t, DNS_NAT_CHAIN));
     NOP(ipt_flush_chain(t, DNS_NAT_CHAIN));
-    static uint32_t uids[DNS_NAT_UIDS + 4];
+    static uint32_t uids[DNS_NAT_UIDS + 6];
     int nu = 0;
-    uids[nu++] = MV_XRAY_UID; uids[nu++] = 1001;     /* not uid 0: netd (a hook on it is planned) is rewritten too */
+    uids[nu++] = MV_XRAY_UID;
+    uids[nu++] = AID_RADIO_UID;
+    uids[nu++] = AID_CLAT_UID;
+    if (!c->tether) uids[nu++] = AID_TETHER_DNS;
     long self = self_app_uid(1);
     if (self >= 0) uids[nu++] = (uint32_t)self;
     nu += exclude_uids(uids + nu, DNS_NAT_UIDS);
     for (int i = 0; i < nu; i++)
         NOP(ipt_append(t, DNS_NAT_CHAIN, &SPEC(.owner = true, .uid_lo = uids[i], .uid_hi = uids[i], .target = MVT_RETURN)));
     NOP(ipt_append(t, DNS_NAT_CHAIN, &SPEC(.out_if = "lo", .target = MVT_RETURN)));
+    NOP(ipt_append(t, DNS_NAT_CHAIN, &SPEC(.out_if = "ipsec+", .target = MVT_RETURN)));
+    NOP(ipt_append(t, DNS_NAT_CHAIN, &SPEC(.out_if = "v4-ipsec+", .target = MVT_RETURN)));
+    NOP(ipt_append(t, DNS_NAT_CHAIN, &SPEC(.out_if = "tailscale+", .target = MVT_RETURN)));
+    NOP(ipt_append(t, DNS_NAT_CHAIN, &SPEC(.out_if = "wg+", .target = MVT_RETURN)));
     for (int i = 0; i < n; i++) NOP(ipt_append(t, DNS_NAT_CHAIN, &SPEC(.out_if = ifaces[i], .target = MVT_RETURN)));
     static const int protos[2] = { IPPROTO_UDP, IPPROTO_TCP };
     int rules = 0;
@@ -740,6 +807,7 @@ int apply_routing_rules(void)
 {
     cfg_t c; load_cfg(&c);
     tcp_tune_apply();
+    if (c.tether) tether_offload_set(true);
     char token[33];
     if (bpf_config_token(token)) return apply_bpf_rules(&c, token);
     int tp_port = 0;
@@ -760,6 +828,12 @@ int apply_routing_rules(void)
     if (t) {
         build_xray_mark(t, false, &c);
         NOP(ipt_new_chain(t, "HOTSPOT_PREROUTING"));
+        NOP(ipt_flush_chain(t, "HOTSPOT_PREROUTING"));
+        NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = "lo", .target = MVT_RETURN)));
+        NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = TUN_NAME, .target = MVT_RETURN)));
+        NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = "ipsec+", .target = MVT_RETURN)));
+        NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = "v4-ipsec+", .target = MVT_RETURN)));
+        for (int i = 0; i < c.nb; i++) NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = c.bypass[i], .target = MVT_RETURN)));
         for (int i = 0; i < c.n4; i++) NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.dst = c.skip4[i], .target = MVT_RETURN)));
         if (c.tether) {               /* ICMP too, so it reaches table 100 like tcp/udp */
             static const int hp[3] = { IPPROTO_TCP, IPPROTO_UDP, IPPROTO_ICMP };
@@ -792,11 +866,25 @@ int apply_routing_rules(void)
         for (int i = 0; i < c.nb && nbi < 8; i++) bifs[nbi++] = c.bypass[i];
         dns_nat_apply(&c, bifs, nbi);          /* after XRAY_MARK: the DNS packet is marked before it is rewritten */
     }
-    if (c.tether && (t = begin(AF_INET, "nat"))) {   /* force tethered DNS to 1.1.1.1 */
-        for (const char **p = LAN_V4; *p; p++) {
-            NOP(ipt_insert(t, "PREROUTING", 1, &SPEC(.in_if = TUN_NAME, .in_inv = true, .dst = *p, .proto = IPPROTO_UDP, .dport_lo = 53, .target = MVT_DNAT, .dnat_to = "1.1.1.1")));
-            NOP(ipt_insert(t, "PREROUTING", 1, &SPEC(.in_if = TUN_NAME, .in_inv = true, .dst = *p, .proto = IPPROTO_TCP, .dport_lo = 53, .target = MVT_DNAT, .dnat_to = "1.1.1.1")));
+#define HS_DNS_NAT_CHAIN "XRAY_HS_DNS_NAT"
+    if (c.tether && (t = begin(AF_INET, "nat"))) {   /* force tethered private DNS to 1.1.1.1 without touching 127.0.0.0/8 or lo/bypass */
+        NOP(ipt_new_chain(t, HS_DNS_NAT_CHAIN));
+        NOP(ipt_flush_chain(t, HS_DNS_NAT_CHAIN));
+        NOP(ipt_append(t, HS_DNS_NAT_CHAIN, &SPEC(.in_if = "lo", .target = MVT_RETURN)));
+        NOP(ipt_append(t, HS_DNS_NAT_CHAIN, &SPEC(.in_if = TUN_NAME, .target = MVT_RETURN)));
+        NOP(ipt_append(t, HS_DNS_NAT_CHAIN, &SPEC(.in_if = "ipsec+", .target = MVT_RETURN)));
+        NOP(ipt_append(t, HS_DNS_NAT_CHAIN, &SPEC(.in_if = "v4-ipsec+", .target = MVT_RETURN)));
+        NOP(ipt_append(t, HS_DNS_NAT_CHAIN, &SPEC(.in_if = "tailscale+", .target = MVT_RETURN)));
+        NOP(ipt_append(t, HS_DNS_NAT_CHAIN, &SPEC(.in_if = "wg+", .target = MVT_RETURN)));
+        for (int i = 0; i < c.nb; i++)
+            NOP(ipt_append(t, HS_DNS_NAT_CHAIN, &SPEC(.in_if = c.bypass[i], .target = MVT_RETURN)));
+        for (const char **p = DNS_PRIVATE_V4; *p; p++) {
+            NOP(ipt_append(t, HS_DNS_NAT_CHAIN, &SPEC(.dst = *p, .proto = IPPROTO_UDP, .dport_lo = 53, .target = MVT_DNAT, .dnat_to = DNS_NAT_TO)));
+            NOP(ipt_append(t, HS_DNS_NAT_CHAIN, &SPEC(.dst = *p, .proto = IPPROTO_TCP, .dport_lo = 53, .target = MVT_DNAT, .dnat_to = DNS_NAT_TO)));
         }
+        ipt_spec jhs = SPEC(.target = MVT_JUMP, .jump_chain = HS_DNS_NAT_CHAIN);
+        while (ipt_delete(t, "PREROUTING", &jhs) == 0) {}
+        NOP(ipt_insert(t, "PREROUTING", 1, &jhs));
         commit(t, "v4 nat");
     }
     ip_rule(AF_INET, FR_ACT_GOTO, 5000, -1, "lo", NULL, NULL, -1, 6000, false, 0);
@@ -813,6 +901,12 @@ int apply_routing_rules(void)
         if ((t = begin(AF_INET6, "mangle"))) {
             build_xray_mark(t, true, &c);
             NOP(ipt_new_chain(t, "HOTSPOT_PREROUTING"));
+            NOP(ipt_flush_chain(t, "HOTSPOT_PREROUTING"));
+            NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = "lo", .target = MVT_RETURN)));
+            NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = TUN_NAME, .target = MVT_RETURN)));
+            NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = "ipsec+", .target = MVT_RETURN)));
+            NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = "v4-ipsec+", .target = MVT_RETURN)));
+            for (int i = 0; i < c.nb; i++) NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = c.bypass[i], .target = MVT_RETURN)));
             for (int i = 0; i < c.n6; i++) NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = TUN_NAME, .in_inv = true, .dst = c.skip6[i], .target = MVT_RETURN)));
             if (c.tether) NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.in_if = TUN_NAME, .in_inv = true, .target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
             NOP(ipt_insert(t, "PREROUTING", 1, &SPEC(.target = MVT_JUMP, .jump_chain = "HOTSPOT_PREROUTING")));
@@ -832,18 +926,13 @@ int apply_routing_rules(void)
         for (int i = 0; i < c.n6; i++) RULE_TABLE(AF_INET6, 5025, RT_TABLE_MAIN, NULL, NULL, c.skip6[i], -1, 0, false, 0);
         if (c.tether) for (const char **p = LAN_V6; *p; p++) RULE_TABLE(AF_INET6, 5030, 100, NULL, *p, NULL, -1, 0, false, 0);
     } else {
-        /* Block IPv6 (modes 1/2 let the non-proxied interfaces keep their own) */
+        /* Block IPv6 cleanly with instant ICMPv6 No Route REJECT (< 1 ms Happy Eyeballs fallback) while preserving NDP/SLAAC. */
         if (c.mode != 1 && c.mode != 2) ip_rule(AF_INET6, FR_ACT_UNREACHABLE, 1010, -1, NULL, NULL, NULL, -1, 0, true, PROXY_MARK);
-        if ((t = begin(AF_INET6, "mangle"))) {
-            build_v6_block(t, &c);
-            NOP(ipt_new_chain(t, "HOTSPOT_PREROUTING"));
-            NOP(ipt_append(t, "HOTSPOT_PREROUTING", &SPEC(.target = MVT_DROP)));
-            NOP(ipt_insert(t, "PREROUTING", 1, &SPEC(.target = MVT_JUMP, .jump_chain = "HOTSPOT_PREROUTING")));
-            commit(t, "v6 mangle");
-        }
         if ((t = begin(AF_INET6, "filter"))) {
             forward_rules(t, true);
+            build_v6_block_filter(t, &c);
             NOP(ipt_new_chain(t, "HOTSPOT_FORWARD"));
+            NOP(ipt_flush_chain(t, "HOTSPOT_FORWARD"));
             NOP(ipt_append(t, "HOTSPOT_FORWARD", &SPEC(.target = MVT_REJECT, .reject_with = MVR_6_NO_ROUTE)));
             NOP(ipt_insert(t, "FORWARD", 1, &SPEC(.target = MVT_JUMP, .jump_chain = "HOTSPOT_FORWARD")));
             commit(t, "v6 filter");
@@ -959,6 +1048,7 @@ void clear_routing_rules(void)
     dns_nat_clear();
     if ((t = ipt_tx_begin(AF_INET, "mangle"))) {
         drop_chain(t, "OUTPUT", "XRAY_MARK");
+        NOP(ipt_flush_chain(t, "XRAY_CLS")); NOP(ipt_delete_chain(t, "XRAY_CLS"));
         drop_chain(t, "PREROUTING", "HOTSPOT_PREROUTING");
         drop_chain(t, "FORWARD", "HOTSPOT_FORWARD");
         g_web_port = 0;
@@ -978,6 +1068,7 @@ void clear_routing_rules(void)
     rule_del(AF_INET, 5000, false); rule_del(AF_INET, 5010, false); rule_del(AF_INET, 5020, false);
     rule_del(AF_INET, 5025, true); rule_del(AF_INET, 5030, true); rule_del(AF_INET, 6000, false);
     if ((t = ipt_tx_begin(AF_INET, "nat"))) {
+        drop_chain(t, "PREROUTING", HS_DNS_NAT_CHAIN);
         for (const char **p = LAN_V4; *p; p++) {
             NOP(ipt_delete(t, "PREROUTING", &SPEC(.in_if = TUN_NAME, .in_inv = true, .dst = *p, .proto = IPPROTO_UDP, .dport_lo = 53, .target = MVT_DNAT, .dnat_to = "1.1.1.1")));
             NOP(ipt_delete(t, "PREROUTING", &SPEC(.in_if = TUN_NAME, .in_inv = true, .dst = *p, .proto = IPPROTO_TCP, .dport_lo = 53, .target = MVT_DNAT, .dnat_to = "1.1.1.1")));
@@ -987,6 +1078,7 @@ void clear_routing_rules(void)
 
     if ((t = ipt_tx_begin(AF_INET6, "mangle"))) {
         drop_chain(t, "OUTPUT", "XRAY_MARK");
+        NOP(ipt_flush_chain(t, "XRAY_CLS")); NOP(ipt_delete_chain(t, "XRAY_CLS"));
         drop_chain(t, "PREROUTING", "HOTSPOT_PREROUTING");
         drop_chain(t, "FORWARD", "HOTSPOT_FORWARD");
         g_web_port6 = 0;
@@ -996,6 +1088,7 @@ void clear_routing_rules(void)
     rule_del(AF_INET6, 1010, true); rule_del(AF_INET6, 5025, true); rule_del(AF_INET6, 5030, true);
     if ((t = ipt_tx_begin(AF_INET6, "filter"))) {
         forward_rules(t, false);
+        drop_chain(t, "OUTPUT", TUN_V6BLK_CHAIN);
         drop_chain(t, "FORWARD", "HOTSPOT_FORWARD");
         drop_tun_block(t);
         commit(t, "v6 filter clear");
@@ -1005,5 +1098,6 @@ void clear_routing_rules(void)
     NOP(nl_route_flush_table(AF_INET, 100)); NOP(nl_route_flush_table(AF_INET6, 100));
     NOP(link_set_up(TUN_NAME, false));
     traffic_remove();                    /* Traffic Monitor counters hang off xraytun0 */
+    tether_offload_set(false);
     tcp_tune_restore();
 }

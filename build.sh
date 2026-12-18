@@ -126,7 +126,14 @@ need() {
 # 16 KB page devices: align the LOAD segments of every executable built here (a no-op for 32-bit ABIs).
 PAGE_LDFLAG="-Wl,-z,max-page-size=16384"
 
+apply_xray_patches() {
+    if [[ -d patches/xray-core ]]; then
+        cp -rf patches/xray-core/. core/xray-core/
+    fi
+}
+
 xray_src_hash() {
+    apply_xray_patches
     {
         find core/xray-core -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) \
             -not -path '*/.git/*' -print0 | sort -z | xargs -0 sha256sum

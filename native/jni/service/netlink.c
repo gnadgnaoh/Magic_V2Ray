@@ -9,6 +9,7 @@
 #include <linux/rtnetlink.h>
 #include <linux/fib_rules.h>
 #include <linux/neighbour.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,8 @@
 #define RT_TABLES "/data/misc/net/rt_tables"
 
 static unsigned g_seq;
+static pthread_mutex_t g_nl_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_nl_fd = -1;
 
 static int nl_open(void)
 {
@@ -42,6 +45,25 @@ static int nl_open(void)
     if (bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0) { int e = -errno; close(fd); return e; }
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     return fd;
+}
+
+static int nl_cmd_fd_locked(void)
+{
+    if (g_nl_fd >= 0) {
+        char drain_buf[4096];
+        while (recv(g_nl_fd, drain_buf, sizeof drain_buf, MSG_DONTWAIT) > 0) {}
+        return g_nl_fd;
+    }
+    g_nl_fd = nl_open();
+    return g_nl_fd;
+}
+
+static void nl_cmd_reset_locked(void)
+{
+    if (g_nl_fd >= 0) {
+        close(g_nl_fd);
+        g_nl_fd = -1;
+    }
 }
 
 static int addattr(struct nlmsghdr *n, size_t max, int type, const void *d, int len)
@@ -64,49 +86,114 @@ static void parse_rta(struct rtattr **tb, int max, struct rtattr *rta, int len)
         if (rta->rta_type <= max) tb[rta->rta_type] = rta;
 }
 
-/* Send a request that wants an ACK. 0 or -errno. */
+/* Send a request that wants an ACK. 0 or -errno. Reuses persistent g_nl_fd with 1 reconnect retry. */
 static int nl_talk(struct nlmsghdr *n)
 {
-    int fd = nl_open(); if (fd < 0) return fd;
+    pthread_mutex_lock(&g_nl_mu);
     struct sockaddr_nl dst = { .nl_family = AF_NETLINK };
-    char buf[8192]; int err = -EIO;
+    char buf[8192];
+    int err = -EIO;
     n->nlmsg_flags |= NLM_F_REQUEST | NLM_F_ACK;
-    n->nlmsg_seq = ++g_seq;
-    if (sendto(fd, n, n->nlmsg_len, 0, (struct sockaddr *)&dst, sizeof dst) < 0) { err = -errno; goto out; }
-    for (;;) {
-        ssize_t r = recv(fd, buf, sizeof buf, 0);
-        if (r < 0) { if (errno == EINTR) continue; err = -errno; goto out; }
-        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, (size_t)r); h = NLMSG_NEXT(h, r))
-            if (h->nlmsg_type == NLMSG_ERROR) { err = ((struct nlmsgerr *)NLMSG_DATA(h))->error; goto out; }
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int fd = nl_cmd_fd_locked();
+        if (fd < 0) { err = fd; break; }
+        unsigned seq = ++g_seq;
+        if (seq == 0) seq = ++g_seq;
+        n->nlmsg_seq = seq;
+        if (sendto(fd, n, n->nlmsg_len, 0, (struct sockaddr *)&dst, sizeof dst) < 0) {
+            err = -errno;
+            nl_cmd_reset_locked();
+            continue;
+        }
+        bool got_ack = false;
+        for (;;) {
+            ssize_t r = recv(fd, buf, sizeof buf, 0);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                err = -errno;
+                nl_cmd_reset_locked();
+                break;
+            }
+            if (r == 0) {
+                err = -EIO;
+                nl_cmd_reset_locked();
+                break;
+            }
+            size_t rem = (size_t)r;
+            for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, rem); h = NLMSG_NEXT(h, rem)) {
+                if (h->nlmsg_seq != seq) continue;
+                if (h->nlmsg_type == NLMSG_ERROR) {
+                    err = ((struct nlmsgerr *)NLMSG_DATA(h))->error;
+                    got_ack = true;
+                    break;
+                }
+            }
+            if (got_ack) break;
+        }
+        if (got_ack) break;
     }
-out:
-    close(fd);
+    pthread_mutex_unlock(&g_nl_mu);
     return err;
 }
 
 typedef int (*dump_cb)(struct nlmsghdr *, void *);
 
-/* Dump request; callback returns nonzero to stop early. */
+/* Dump request; callback returns nonzero to stop early (remaining multipart messages are still drained). */
 static int nl_dump(struct nlmsghdr *n, dump_cb cb, void *arg)
 {
-    int fd = nl_open(); if (fd < 0) return fd;
+    size_t cap = 65536;
+    char *buf = malloc(cap);
+    if (!buf) return -ENOMEM;
+
+    pthread_mutex_lock(&g_nl_mu);
     struct sockaddr_nl dst = { .nl_family = AF_NETLINK };
-    size_t cap = 65536; char *buf = malloc(cap); int err = 0;
-    if (!buf) { close(fd); return -ENOMEM; }
+    int err = 0;
     n->nlmsg_flags |= NLM_F_REQUEST | NLM_F_DUMP;
-    n->nlmsg_seq = ++g_seq;
-    if (sendto(fd, n, n->nlmsg_len, 0, (struct sockaddr *)&dst, sizeof dst) < 0) { err = -errno; goto out; }
-    for (;;) {
-        ssize_t r = recv(fd, buf, cap, 0);
-        if (r < 0) { if (errno == EINTR) continue; err = -errno; goto out; }
-        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, (size_t)r); h = NLMSG_NEXT(h, r)) {
-            if (h->nlmsg_type == NLMSG_DONE) goto out;
-            if (h->nlmsg_type == NLMSG_ERROR) { err = ((struct nlmsgerr *)NLMSG_DATA(h))->error; goto out; }
-            if (cb(h, arg)) goto out;
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int fd = nl_cmd_fd_locked();
+        if (fd < 0) { err = fd; break; }
+        unsigned seq = ++g_seq;
+        if (seq == 0) seq = ++g_seq;
+        n->nlmsg_seq = seq;
+        if (sendto(fd, n, n->nlmsg_len, 0, (struct sockaddr *)&dst, sizeof dst) < 0) {
+            err = -errno;
+            nl_cmd_reset_locked();
+            continue;
         }
+        bool done = false, cb_stopped = false;
+        err = 0;
+        for (;;) {
+            ssize_t r = recv(fd, buf, cap, 0);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                err = -errno;
+                nl_cmd_reset_locked();
+                break;
+            }
+            if (r == 0) {
+                err = -EIO;
+                nl_cmd_reset_locked();
+                break;
+            }
+            size_t rem = (size_t)r;
+            for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, rem); h = NLMSG_NEXT(h, rem)) {
+                if (h->nlmsg_seq != seq) continue;
+                if (h->nlmsg_type == NLMSG_DONE) { done = true; break; }
+                if (h->nlmsg_type == NLMSG_ERROR) {
+                    err = ((struct nlmsgerr *)NLMSG_DATA(h))->error;
+                    done = true;
+                    break;
+                }
+                if (!cb_stopped && cb(h, arg)) cb_stopped = true;
+            }
+            if (done) break;
+        }
+        if (done || cb_stopped) break;
     }
-out:
-    free(buf); close(fd);
+    pthread_mutex_unlock(&g_nl_mu);
+    free(buf);
     return err;
 }
 

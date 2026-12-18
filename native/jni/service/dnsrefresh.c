@@ -10,7 +10,9 @@
  *
  * It rewrites the config and prints "changed" / "unchanged" / "skipped: ...". xray is soft restarted (restart_xray: firewall and ip rules stay, only the tun is recreated) when the pins changed or the active interface switched; if the pins are unchanged on the same interface xray keeps running. */
 #include "common.h"
+#include "netlink.h"
 #include "service.h"
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +30,7 @@
 extern char **environ;
 
 static char g_last_iface[64];                     /* active interface at the last refresh / start (guarded by g_lock) */
+static char g_last_v4[INET_ADDRSTRLEN];           /* primary IPv4 of g_last_iface (detects Wi-Fi A -> Wi-Fi B on wlan0) */
 static char g_apk_copy[300];                    /* <moddir>/app.apk: own read-only copy, independent of /data/app */
 static pthread_mutex_t g_apk_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -129,6 +132,7 @@ static bool run_java(const char *apk, const char *cfg, const char *helper, char 
 int dns_refresh_run(void)
 {
     if (!proc_running("xray")) return 0;
+    sysdns_invalidate_cache();
     char cfg[300], apk[512], helper[300], res[256];
     u_ov_path(cfg, sizeof cfg, CONFIG_NAME, DATADIR "/" CONFIG_NAME);
     snprintf(helper, sizeof helper, "%s/bin/xhuskydg_helper", g_moddir);
@@ -147,22 +151,23 @@ int dns_refresh_run(void)
     if (!ok) log_msg("dns refresh: helper failed or timed out, restarting xray with the old config");
     else if (strcmp(res, "changed") && strcmp(res, "unchanged")) log_msg("dns refresh: %s", res[0] ? res : "no output");
 
-    char cur_if[64] = "";
+    char cur_if[64] = "", cur_v4[INET_ADDRSTRLEN] = "";
     if (get_routed_interface(cur_if, sizeof cur_if) < 0) cur_if[0] = 0;
+    if (cur_if[0] && !nl_addr_first_v4(cur_if, cur_v4, sizeof cur_v4)) cur_v4[0] = 0;
     bool unchanged = ok && (!strcmp(res, "unchanged") || !strncmp(res, "skipped: ", 9));
     bool pins_changed = !unchanged;                               /* failure counts as "changed": keep the old behaviour */
     bool same_iface = g_last_iface[0] && cur_if[0] && !strcmp(cur_if, g_last_iface);
+    bool same_v4 = (!g_last_v4[0] && !cur_v4[0]) || (g_last_v4[0] && cur_v4[0] && !strcmp(cur_v4, g_last_v4));
 
     if (proc_running("xray")) {
-        if (!pins_changed && same_iface) {
-            /* Same interface and the pins did not change: nothing in xray is stale (this is the periodic address/RA
-             * noise of cellular interfaces). Do not kill xray or recreate the tun, just give uid 0 its normal routing back. */
-            log_msg("dns refresh: pins unchanged on %s, keeping xray running", cur_if);
+        if (!pins_changed && same_iface && same_v4) {
+            /* Same interface, same IPv4 and the pins did not change: nothing in xray is stale. */
+            log_msg("dns refresh: pins unchanged on %s (%s), keeping xray running", cur_if, cur_v4[0] ? cur_v4 : "no-v4");
             root_direct_window(false);
         } else {
-            /* Pins changed or the active interface really switched: the old connections and the sockets bound to the
-             * old network are dead, restart. */
-            log_msg("dns refresh: %s, restarting xray", pins_changed ? "pins updated" : "pins unchanged, interface changed");
+            /* Pins changed, interface switched, or IPv4 changed (e.g. roamed Wi-Fi A -> Wi-Fi B on wlan0): restart. */
+            const char *why_msg = pins_changed ? "pins updated" : (!same_iface ? "pins unchanged, interface changed" : "IPv4 changed on same interface");
+            log_msg("dns refresh: %s, restarting xray", why_msg);
             rc = restart_xray();                /* closes the direct window itself */
             if (rc < 0) { root_direct_window(false); rc = -1; }
         }
@@ -170,6 +175,7 @@ int dns_refresh_run(void)
         root_direct_window(false);
     }
     snprintf(g_last_iface, sizeof g_last_iface, "%s", cur_if);
+    snprintf(g_last_v4, sizeof g_last_v4, "%s", cur_v4);
     pthread_mutex_unlock(&g_lock);
     return rc;
 }
@@ -179,6 +185,7 @@ int dns_refresh_run(void)
  * already has the real network and no restart or lock is needed. Best effort. */
 void dns_refresh_prepare(void)
 {
+    sysdns_invalidate_cache();
     char cfg[300], apk[512], helper[300], res[256];
     u_ov_path(cfg, sizeof cfg, CONFIG_NAME, DATADIR "/" CONFIG_NAME);
     snprintf(helper, sizeof helper, "%s/bin/xhuskydg_helper", g_moddir);
@@ -186,9 +193,11 @@ void dns_refresh_prepare(void)
     if (!run_java(apk, cfg, helper, res, sizeof res)) { log_msg("dns refresh before start: helper failed or timed out"); return; }
     log_msg("dns refresh before start: %s", res[0] ? res : "no output");
     /* remember the network xray is about to start on, so the first periodic refresh can tell "same interface" */
-    char ifn[64] = "";
+    char ifn[64] = "", v4[INET_ADDRSTRLEN] = "";
     if (get_routed_interface(ifn, sizeof ifn) < 0) ifn[0] = 0;
+    if (ifn[0] && !nl_addr_first_v4(ifn, v4, sizeof v4)) v4[0] = 0;
     pthread_mutex_lock(&g_lock);
     snprintf(g_last_iface, sizeof g_last_iface, "%s", ifn);
+    snprintf(g_last_v4, sizeof g_last_v4, "%s", v4);
     pthread_mutex_unlock(&g_lock);
 }

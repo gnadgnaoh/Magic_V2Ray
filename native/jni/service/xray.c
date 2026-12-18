@@ -13,6 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -329,6 +332,48 @@ static int location_assets_open(void)
     return fd;
 }
 
+#define XUDP_KEY_FILE DATADIR "/xudp_base.key"
+
+/* Persistent 32-byte RawURLEncoding (43-char unpadded URL-safe Base64) XUDP base key so Full-Cone
+ * NAT mappings (STUN/WebRTC/gaming) survive soft Xray reloads across network handovers. */
+static bool load_or_create_xudp_key(char out[44])
+{
+    static const char B64URL[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    char buf[64];
+    if (u_read(XUDP_KEY_FILE, buf, sizeof buf) > 0) {
+        u_trim(buf);
+        if (strlen(buf) == 43 && strspn(buf, B64URL) == 43) {
+            memcpy(out, buf, 44);
+            return true;
+        }
+    }
+    uint8_t raw[33] = {0};
+    if (getrandom(raw, 32, 0) != 32) {
+        int ur = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (ur < 0) return false;
+        ssize_t got = read(ur, raw, 32);
+        close(ur);
+        if (got != 32) return false;
+    }
+    int o = 0;
+    for (int i = 0; i < 32; i += 3) {
+        uint32_t v = ((uint32_t)raw[i] << 16) | ((uint32_t)raw[i + 1] << 8) | (uint32_t)raw[i + 2];
+        out[o++] = B64URL[(v >> 18) & 63];
+        out[o++] = B64URL[(v >> 12) & 63];
+        if (o < 43) out[o++] = B64URL[(v >> 6) & 63];
+        if (o < 43) out[o++] = B64URL[v & 63];
+    }
+    out[43] = 0;
+    int fd = open(XUDP_KEY_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        (void)!write(fd, out, 43);
+        (void)!write(fd, "\n", 1);
+        fchmod(fd, 0600);
+        close(fd);
+    }
+    return true;
+}
+
 /* Soft Go runtime memory cap scaled to total device RAM (no FreeOSMemory thrashing):
  *   <= 3 GiB -> 160MiB, <= 6 GiB -> 224MiB, > 6 GiB -> 320MiB (fallback 256MiB). */
 static void compute_gomemlimit(char *out, size_t n)
@@ -352,7 +397,7 @@ static void compute_gomemlimit(char *out, size_t n)
  * a successful exec closes it, so EOF there means "xray is running". */
 static pid_t spawn_xray(int *dns_fd_out)
 {
-    char xray[300], cfg[300], envfd[32], envasset[64], envdns[32], envmem[32];
+    char xray[300], cfg[300], envfd[32], envasset[64], envdns[32], envmem[32], envxudp[80], envprocs[32];
     *dns_fd_out = -1;
     bin(xray, sizeof xray, "xray");
     {   /* only the xray-core this helper was built with may run */
@@ -381,20 +426,35 @@ static pid_t spawn_xray(int *dns_fd_out)
     snprintf(envasset, sizeof envasset, "XRAY_LOCATION_ASSET=/proc/self/fd/%d", assetfd);
     if (dns_sv[1] >= 0) snprintf(envdns, sizeof envdns, "MV_DNS_SYSTEM_FD=%d", dns_sv[1]);
     compute_gomemlimit(envmem, sizeof envmem);
+    char xudp_key[44] = "";
+    bool have_xudp = load_or_create_xudp_key(xudp_key);
+    if (have_xudp) snprintf(envxudp, sizeof envxudp, "XRAY_XUDP_BASEKEY=%s", xudp_key);
+    int goprocs = 0;
+    {
+        char pv[16];
+        if (settings_query("goMaxProcs", pv, sizeof pv) && pv[0]) goprocs = atoi(pv);
+        if (goprocs > 0 && goprocs <= 32) snprintf(envprocs, sizeof envprocs, "GOMAXPROCS=%d", goprocs);
+        else goprocs = 0;
+    }
     int n = 0; while (environ[n]) n++;
-    char **env = malloc((n + 5) * sizeof *env);
+    char **env = malloc((n + 8) * sizeof *env);
     int m = 0;
-    bool has_gomemlimit = false;
+    bool has_gomemlimit = false, has_xudp = false, has_goprocs = false;
     for (int i = 0; i < n; i++) {
         if (!strncmp(environ[i], "XRAY_LOCATION_ASSET=", 20) || !strncmp(environ[i], "XRAY_TUN_FD=", 12) ||
-            !strncmp(environ[i], "MV_DNS_SYSTEM_FD=", 17)) continue;
+            !strncmp(environ[i], "MV_DNS_SYSTEM_FD=", 17) ||
+            !strncmp(environ[i], "LD_PRELOAD=", 11) || !strncmp(environ[i], "LD_LIBRARY_PATH=", 16)) continue;
         if (!strncmp(environ[i], "GOMEMLIMIT=", 11)) has_gomemlimit = true;
+        if (!strncmp(environ[i], "XRAY_XUDP_BASEKEY=", 18)) has_xudp = true;
+        if (!strncmp(environ[i], "GOMAXPROCS=", 11)) has_goprocs = true;
         env[m++] = environ[i];
     }
     if (tun >= 0) env[m++] = envfd;
     if (assetfd >= 0) env[m++] = envasset;
     if (dns_sv[1] >= 0) env[m++] = envdns;
     if (!has_gomemlimit) env[m++] = envmem;
+    if (have_xudp && !has_xudp) env[m++] = envxudp;
+    if (goprocs > 0 && !has_goprocs) env[m++] = envprocs;
     env[m] = NULL;
     char *argv[] = { xray, "run", "-c", "stdin:", "-format", "json", NULL };
     int out = log_fd();
@@ -416,10 +476,19 @@ static pid_t spawn_xray(int *dns_fd_out)
         return -1;
     }
 
+    pid_t parent_pid = getpid();
     pid_t pid = fork();
     if (pid == 0) {
         int rec[2];
         setsid();
+        struct rlimit rl = { 65536, 65536 };
+        if (setrlimit(RLIMIT_NOFILE, &rl) != 0) {
+            struct rlimit cur;
+            if (getrlimit(RLIMIT_NOFILE, &cur) == 0 && cur.rlim_cur < cur.rlim_max) {
+                cur.rlim_cur = cur.rlim_max;
+                (void)setrlimit(RLIMIT_NOFILE, &cur);
+            }
+        }
         if (tun >= 0) fcntl(tun, F_SETFD, 0);        /* the fds xray must inherit: the tun ... */
         if (assetfd >= 0) fcntl(assetfd, F_SETFD, 0);/* ... the geo database directory ... */
         if (dns_sv[1] >= 0) fcntl(dns_sv[1], F_SETFD, 0); /* ... and the system DNS socket */
@@ -437,6 +506,9 @@ static pid_t spawn_xray(int *dns_fd_out)
             /* Changing gid while staying uid 0 keeps all root capabilities across execve(). */
             (void)setresgid(xgid, xgid, xgid);
         }
+        /* setresuid/setresgid clears pdeath_signal in the kernel: arm it AFTER dropping privileges. */
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent_pid) _exit(0);
         execve(xray, argv, env);
         rec[0] = -1; rec[1] = errno;
         (void)!write(ep[1], rec, sizeof rec);

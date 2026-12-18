@@ -25,6 +25,7 @@
 #define SYSDNS_QUERY_TIMEOUT   3000
 #define SYSDNS_SPAWN_TIMEOUT   6000
 #define SYSDNS_RESPAWN_GUARD   2000
+#define SYSDNS_IDLE_REAP_MS    20000
 
 extern char **environ;
 
@@ -37,8 +38,23 @@ static pid_t g_app_pid = -1;
 static int g_app_in = -1;
 static int g_app_out = -1;
 static int64_t g_last_spawn_ms = 0;
+static int64_t g_last_use_ms = 0;
 static pthread_mutex_t g_app_mu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned g_ctrl_seq = 1;
+
+/* C-side cache for `localdns` server list: avoids keeping a 35-55 MB ART JVM resident while idle.
+ * Invalidated on network/link/DNS changes (iface.c / dnsrefresh.c). */
+static pthread_mutex_t g_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_dns_cache[512];
+static bool g_dns_cache_valid;
+
+void sysdns_invalidate_cache(void)
+{
+    pthread_mutex_lock(&g_cache_mu);
+    g_dns_cache_valid = false;
+    g_dns_cache[0] = 0;
+    pthread_mutex_unlock(&g_cache_mu);
+}
 
 static void close_fd(int *fd)
 {
@@ -205,6 +221,7 @@ static bool query_app_process(int stop_fd, const char *req, int min_timeout_ms, 
         if (min_timeout_ms > timeout) timeout = min_timeout_ms;
         if (write_all(g_app_in, line, (size_t)req_len, stop_fd, 1000) &&
             read_line_poll(g_app_out, stop_fd, timeout, reply, cap)) {
+            g_last_use_ms = u_mono_ms();
             pthread_mutex_unlock(&g_app_mu);
             return true;
         }
@@ -223,6 +240,7 @@ static bool query_app_process(int stop_fd, const char *req, int min_timeout_ms, 
 bool sysdns_refresh_via_pipe(const char *cfg_path, const char *helper_path, char *res, size_t cap)
 {
     if (!cfg_path || !helper_path || !res || cap == 0) return false;
+    sysdns_invalidate_cache();
     res[0] = 0;
     char req[700], reply[512];
     pthread_mutex_lock(&g_app_mu);
@@ -251,19 +269,51 @@ static void extract_seq(const char *req, char *seq, size_t cap)
     seq[i] = 0;
 }
 
+static bool is_get_req(const char *req)
+{
+    return !strncasecmp(req, "get", 3) && (req[3] == ' ' || req[3] == '\t' || req[3] == 0);
+}
+
+static void maybe_reap_idle_jvm(void)
+{
+    if (pthread_mutex_trylock(&g_app_mu) != 0) return;
+    if (g_app_pid > 1 && g_last_use_ms > 0 && (u_mono_ms() - g_last_use_ms) >= SYSDNS_IDLE_REAP_MS) {
+        LOGD("sysdns: reaping idle app_process helper pid %d", (int)g_app_pid);
+        stop_app_process();
+    }
+    pthread_mutex_unlock(&g_app_mu);
+}
+
 static void *sysdns_loop(void *arg)
 {
     (void)arg;
-    /* Warm up app_process in parallel with xray startup so the first query is fast. */
-    (void)ensure_app_process(NULL);
+    /* Warm up app_process only when no cached DNS list is available yet. */
+    pthread_mutex_lock(&g_cache_mu);
+    bool have_cache = g_dns_cache_valid && g_dns_cache[0] != 0;
+    pthread_mutex_unlock(&g_cache_mu);
+    if (!have_cache) {
+        pthread_mutex_lock(&g_app_mu);
+        if (ensure_app_process(NULL)) g_last_use_ms = u_mono_ms();
+        pthread_mutex_unlock(&g_app_mu);
+    }
 
     char req[256];
     size_t rlen = 0;
     for (;;) {
+        int poll_ms = -1;
+        pthread_mutex_lock(&g_app_mu);
+        if (g_app_pid > 1) poll_ms = 5000;
+        pthread_mutex_unlock(&g_app_mu);
+
         struct pollfd p[2] = { { g_xray_fd, POLLIN, 0 }, { g_stop_fd, POLLIN, 0 } };
-        int r = poll(p, 2, -1);
+        int r = poll(p, 2, poll_ms);
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0 || (p[1].revents & POLLIN)) break;
+        if (r < 0) break;
+        if (p[1].revents & POLLIN) break;
+        if (r == 0) {
+            maybe_reap_idle_jvm();
+            continue;
+        }
         if (!(p[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
 
         char buf[256];
@@ -279,11 +329,32 @@ static void *sysdns_loop(void *arg)
                 rlen = 0;
                 u_trim(req);
                 if (!req[0]) continue;
-                char reply[1024], msg[1040];
-                if (!query_app_process(g_stop_fd, req, 0, reply, sizeof reply)) {
-                    char seq[32];
-                    extract_seq(req, seq, sizeof seq);
-                    snprintf(reply, sizeof reply, "%s err sysdns unavailable", seq);
+                char reply[1024], msg[1040], seq[32];
+                extract_seq(req, seq, sizeof seq);
+                bool answered = false;
+
+                if (is_get_req(req)) {
+                    pthread_mutex_lock(&g_cache_mu);
+                    if (g_dns_cache_valid && g_dns_cache[0]) {
+                        snprintf(reply, sizeof reply, "%s %s", seq, g_dns_cache);
+                        answered = true;
+                    }
+                    pthread_mutex_unlock(&g_cache_mu);
+                }
+
+                if (!answered) {
+                    if (!query_app_process(g_stop_fd, req, 0, reply, sizeof reply)) {
+                        snprintf(reply, sizeof reply, "%s err sysdns unavailable", seq);
+                    } else if (is_get_req(req)) {
+                        size_t sl = strlen(seq);
+                        if (!strncmp(reply, seq, sl) && reply[sl] == ' ' && reply[sl + 1] &&
+                            strncasecmp(reply + sl + 1, "err", 3) != 0) {
+                            pthread_mutex_lock(&g_cache_mu);
+                            snprintf(g_dns_cache, sizeof g_dns_cache, "%s", reply + sl + 1);
+                            g_dns_cache_valid = true;
+                            pthread_mutex_unlock(&g_cache_mu);
+                        }
+                    }
                 }
                 int mlen = snprintf(msg, sizeof msg, "%s\n", reply);
                 if (mlen > 0 && !write_all(g_xray_fd, msg, (size_t)mlen, g_stop_fd, 2000)) {
@@ -293,6 +364,7 @@ static void *sysdns_loop(void *arg)
                 req[rlen++] = ch;
             }
         }
+        maybe_reap_idle_jvm();
     }
 out:
     return NULL;

@@ -17,6 +17,7 @@ import android.net.NetworkCapabilities;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
+import android.util.Base64;
 
 import org.json.JSONObject;
 
@@ -28,6 +29,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.SecureRandom;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -594,8 +598,31 @@ public class MagicVpnService extends VpnService {
         return "256MiB";
     }
 
+    /** Persistent 32-byte RawURLEncoding XUDP base key so Full-Cone NAT GlobalIDs survive soft reloads. */
+    private String loadOrCreateXudpBaseKey() {
+        File f = new File(NonRootEnv.root(this), "xudp_base.key");
+        try {
+            if (f.isFile()) {
+                String s = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).trim();
+                if (s.length() == 43 && s.matches("^[A-Za-z0-9_-]{43}$")) return s;
+            }
+            byte[] raw = new byte[32];
+            new SecureRandom().nextBytes(raw);
+            String key = Base64.encodeToString(raw, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
+            Files.write(f.toPath(), (key + "\n").getBytes(StandardCharsets.UTF_8));
+            //noinspection ResultOfMethodCallIgnored
+            f.setReadable(false, false);
+            //noinspection ResultOfMethodCallIgnored
+            f.setReadable(true, true);
+            return key;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private void startXray() throws IOException {
-        boolean v6 = NonRootEnv.settings(this).optBoolean("enableIPv6", false);
+        JSONObject st = NonRootEnv.settings(this);
+        boolean v6 = st.optBoolean("enableIPv6", false);
         File cfg = NonRootEnv.runtimeConfig(this, !v6);
         final String sock = "mv-tun-" + android.os.Process.myPid() + "-" + System.nanoTime();
         final LocalServerSocket server = new LocalServerSocket(sock);
@@ -618,9 +645,19 @@ public class MagicVpnService extends VpnService {
             ProcessBuilder pb = new ProcessBuilder(
                     NonRootEnv.bin(this, "xhuskydg_helper").getPath(), "vpnrun", sock,
                     NonRootEnv.bin(this, "xray").getPath(), "run", "-c", cfg.getPath());
+            pb.environment().remove("LD_PRELOAD");
+            pb.environment().remove("LD_LIBRARY_PATH");
             pb.environment().put("XRAY_LOCATION_ASSET", NonRootEnv.runtimeAssets(this).getPath());
             if (!pb.environment().containsKey("GOMEMLIMIT")) {
                 pb.environment().put("GOMEMLIMIT", softGoMemLimit());
+            }
+            String xudpKey = loadOrCreateXudpBaseKey();
+            if (xudpKey != null && !pb.environment().containsKey("XRAY_XUDP_BASEKEY")) {
+                pb.environment().put("XRAY_XUDP_BASEKEY", xudpKey);
+            }
+            int goMaxProcs = st.optInt("goMaxProcs", 0);
+            if (goMaxProcs > 0 && goMaxProcs <= 32 && !pb.environment().containsKey("GOMAXPROCS")) {
+                pb.environment().put("GOMAXPROCS", String.valueOf(goMaxProcs));
             }
             if (uid != null) pb.environment().put("MV_UID_SOCK", uid.name);
             pb.directory(NonRootEnv.root(this));

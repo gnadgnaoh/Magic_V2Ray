@@ -6,10 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A newer push to a dev* or test* branch makes the running build of that branch pointless: cancel it.
+# A newer push to a dev*, test*, or exp* branch makes the running build of that branch pointless: cancel it.
 concurrency:
-  group: ${{ (startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')) && format('ci-{0}', github.ref) || format('ci-run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test') }}
+  group: ${{ (startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test') || startsWith(github.ref, 'refs/heads/exp')) && format('ci-{0}', github.ref) || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test') || startsWith(github.ref, 'refs/heads/exp') }}
 
 jobs:
   shell:
@@ -233,8 +233,8 @@ jobs:
           sed -i "s|^updateJson=.*|updateJson=https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/alpha-build/update.json|" module/module.prop
           grep '^version=' module/module.prop
 
-      - name: Stamp prerelease version (dev/test only)
-        if: startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')
+      - name: Stamp prerelease version (dev/test/exp only)
+        if: startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test') || startsWith(github.ref, 'refs/heads/exp')
         run: |
           set -e
           base=$(sed -n 's/^version=//p' module/module.prop | head -n 1 | tr -d '\r' | awk '{print $1}')
@@ -258,7 +258,14 @@ jobs:
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
         with:
           gradle-version: '9.4.1'
-          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/alpha' && !startsWith(github.ref, 'refs/heads/dev') && !startsWith(github.ref, 'refs/heads/test') }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/alpha' && !startsWith(github.ref, 'refs/heads/dev') && !startsWith(github.ref, 'refs/heads/test') && !startsWith(github.ref, 'refs/heads/exp') }}
+
+      - name: Apply Xray-core source overlays
+        run: |
+          if [ -d patches/xray-core ]; then
+            cp -rf patches/xray-core/. core/xray-core/
+            (cd core/xray-core && go vet ./common/net/...)
+          fi
 
       - name: Remote WebUI & Desktop Go tests + esbuild
         run: |
@@ -272,7 +279,7 @@ jobs:
         run: |
           echo "rev=$(sed -n 's/^Pkg.Revision *= *//p' "$ANDROID_NDK_HOME/source.properties")" >> "$GITHUB_OUTPUT"
           case "$GITHUB_REF" in
-            refs/heads/dev*|refs/heads/test*) echo "abis=arm64" >> "$GITHUB_OUTPUT" ;;
+            refs/heads/dev*|refs/heads/test*|refs/heads/exp*) echo "abis=arm64" >> "$GITHUB_OUTPUT" ;;
             *) echo "abis=all" >> "$GITHUB_OUTPUT" ;;
           esac
 
@@ -284,7 +291,7 @@ jobs:
           path: |
             module/bin/*/xray
             module/bin/*/xray.version
-          key: bins-xray-${{ steps.ndk.outputs.abis }}-${{ steps.ndk.outputs.rev }}-${{ hashFiles('core/xray-core/**') }}
+          key: bins-xray-${{ steps.ndk.outputs.abis }}-${{ steps.ndk.outputs.rev }}-${{ hashFiles('core/xray-core/**', 'patches/**') }}
 
       - name: Cache curl + BoringSSL archives
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
@@ -308,7 +315,7 @@ jobs:
           path: |
             module/bin/*/xhuskydg_helper
             module/bin/*/xhuskydg_helper.version
-          key: bins-helper-${{ steps.ndk.outputs.abis }}-${{ steps.ndk.outputs.rev }}-${{ hashFiles('core/xray-core/**', 'native/jni/**', 'native/curl/**', 'build.sh') }}
+          key: bins-helper-${{ steps.ndk.outputs.abis }}-${{ steps.ndk.outputs.rev }}-${{ hashFiles('core/xray-core/**', 'patches/**', 'native/jni/**', 'native/curl/**', 'build.sh') }}
 
       # Secret MV2R_KEYSTORE_ENV = the whole content of MV2R_KEYSTORE.env
       # (MV_KEYSTORE_BASE64, MV_KEYSTORE_PASSWORD, MV_KEY_ALIAS, MV_KEY_PASSWORD);
@@ -357,7 +364,7 @@ jobs:
 
       - name: Run release packager
         env:
-          MV_ABIS: ${{ (startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')) && 'arm64-v8a' || '' }}
+          MV_ABIS: ${{ (startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test') || startsWith(github.ref, 'refs/heads/exp')) && 'arm64-v8a' || '' }}
           MV_XRAY_PGO: .pgo/xray.pgo
           MV_KEYSTORE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.MV_KEYSTORE_PASSWORD || '' }}
           MV_KEY_ALIAS: ${{ github.event_name != 'pull_request' && secrets.MV_KEY_ALIAS || '' }}
@@ -388,7 +395,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload x86_64 artifact
-        if: ${{ !(startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')) }}
+        if: ${{ !(startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test') || startsWith(github.ref, 'refs/heads/exp')) }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: magic_v2ray-x86_64
@@ -396,7 +403,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload armeabi-v7a artifact
-        if: ${{ !(startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')) }}
+        if: ${{ !(startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test') || startsWith(github.ref, 'refs/heads/exp')) }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: magic_v2ray-armeabi-v7a
@@ -404,7 +411,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload x86 artifact
-        if: ${{ !(startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')) }}
+        if: ${{ !(startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test') || startsWith(github.ref, 'refs/heads/exp')) }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: magic_v2ray-x86
@@ -412,7 +419,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload universal artifact
-        if: ${{ !(startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')) }}
+        if: ${{ !(startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test') || startsWith(github.ref, 'refs/heads/exp')) }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: magic_v2ray-universal
@@ -552,7 +559,7 @@ jobs:
       name: Publish Dev Pre-release (arm64-v8a)
       runs-on: ubuntu-latest
       needs: [build]
-      if: startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')
+      if: startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test') || startsWith(github.ref, 'refs/heads/exp')
       permissions:
         contents: write
       concurrency:

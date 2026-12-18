@@ -2,10 +2,14 @@
  * (service.sh sections 4 and 6: monitor_net_interfaces). */
 #include "service.h"
 #include "netlink.h"
+#include "privdrop.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <linux/fib_rules.h>
+#include <linux/if_addr.h>
+#include <linux/inet_diag.h>
 #include <linux/rtnetlink.h>
+#include <linux/sock_diag.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -15,7 +19,18 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
+
+#ifndef NETLINK_SOCK_DIAG
+#define NETLINK_SOCK_DIAG 4
+#endif
+#ifndef SOCK_DESTROY
+#define SOCK_DESTROY 21
+#endif
+#ifndef IFA_F_DADFAILED
+#define IFA_F_DADFAILED 0x08
+#endif
 
 static worker_t g_mon;
 
@@ -460,6 +475,7 @@ static void on_event(char *cur_act, char *cur_up, size_t cap)
     if (!g_net_sig_set) { g_net_sig = sig; g_net_sig_set = true; return; }
     if (sig == g_net_sig) return;
     g_net_sig = sig;
+    sysdns_invalidate_cache();
     if (!cur_act[0]) return;                     /* disconnected: refresh when the next network comes up */
     if (proc_running("xray")) {
         log_msg("network changed (%s): refreshing DNS pins in the config", cur_act);
@@ -467,17 +483,220 @@ static void on_event(char *cur_act, char *cur_up, size_t cap)
     }
 }
 
+/* 64-slot address state cache so periodic IPv6 Router Advertisement lifetime refreshes
+ * (RTM_NEWADDR with identical address/prefix/flags) are dropped in O(1) without entering
+ * the 1000 ms debounce loop or waking Netlink/Java helpers. */
+#define RA_CACHE_SLOTS 64
+typedef struct {
+    unsigned ifindex;
+    uint8_t fam, plen;
+    uint32_t state_flags;
+    uint8_t addr[16];
+    bool used;
+} ra_slot_t;
+static ra_slot_t g_ra_tbl[RA_CACHE_SLOTS];
+static unsigned g_ra_evict;
+
+static bool ra_addr_changed(const struct nlmsghdr *h)
+{
+    if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg))) return true;
+    const struct ifaddrmsg *ifa = NLMSG_DATA(h);
+    int alen = ifa->ifa_family == AF_INET ? 4 : (ifa->ifa_family == AF_INET6 ? 16 : 0);
+    if (!alen) return true;
+
+    struct rtattr *tb[IFA_MAX + 1];
+    memset(tb, 0, sizeof tb);
+    int rem = (int)IFA_PAYLOAD(h);
+    for (struct rtattr *a = IFA_RTA(ifa); RTA_OK(a, rem); a = RTA_NEXT(a, rem))
+        if (a->rta_type <= IFA_MAX) tb[a->rta_type] = a;
+
+    struct rtattr *pa = tb[IFA_LOCAL] ? tb[IFA_LOCAL] : tb[IFA_ADDRESS];
+    if (!pa || (int)RTA_PAYLOAD(pa) < alen) return true;
+
+    uint8_t key_addr[16] = {0};
+    memcpy(key_addr, RTA_DATA(pa), (size_t)alen);
+    uint32_t fl = tb[IFA_FLAGS] ? *(uint32_t *)RTA_DATA(tb[IFA_FLAGS]) : ifa->ifa_flags;
+    uint32_t st = fl & (IFA_F_TENTATIVE | IFA_F_DADFAILED | IFA_F_TEMPORARY);
+
+    int free_idx = -1;
+    for (int i = 0; i < RA_CACHE_SLOTS; i++) {
+        if (!g_ra_tbl[i].used) {
+            if (free_idx < 0) free_idx = i;
+            continue;
+        }
+        if (g_ra_tbl[i].ifindex == ifa->ifa_index &&
+            g_ra_tbl[i].fam == ifa->ifa_family &&
+            g_ra_tbl[i].plen == ifa->ifa_prefixlen &&
+            memcmp(g_ra_tbl[i].addr, key_addr, 16) == 0) {
+            if (h->nlmsg_type == RTM_DELADDR) {
+                g_ra_tbl[i].used = false;
+                return true;
+            }
+            if (g_ra_tbl[i].state_flags == st) return false; /* pure valid_lft/preferred_lft refresh */
+            g_ra_tbl[i].state_flags = st;
+            return true;
+        }
+    }
+    if (h->nlmsg_type == RTM_DELADDR) return true;
+    int slot = free_idx >= 0 ? free_idx : (int)(g_ra_evict++ % RA_CACHE_SLOTS);
+    g_ra_tbl[slot].ifindex = ifa->ifa_index;
+    g_ra_tbl[slot].fam = ifa->ifa_family;
+    g_ra_tbl[slot].plen = ifa->ifa_prefixlen;
+    g_ra_tbl[slot].state_flags = st;
+    memcpy(g_ra_tbl[slot].addr, key_addr, 16);
+    g_ra_tbl[slot].used = true;
+    return true;
+}
+
+/* CLOCK_BOOTTIME minus CLOCK_MONOTONIC equals cumulative time spent in deep kernel suspend (Doze). */
+static int64_t suspend_gap_ms(void)
+{
+    struct timespec bt = {0, 0}, mt = {0, 0};
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, &bt) != 0) return 0;
+#else
+    return 0;
+#endif
+    if (clock_gettime(CLOCK_MONOTONIC, &mt) != 0) return 0;
+    int64_t b = (int64_t)bt.tv_sec * 1000 + bt.tv_nsec / 1000000;
+    int64_t m = (int64_t)mt.tv_sec * 1000 + mt.tv_nsec / 1000000;
+    return b > m ? (b - m) : 0;
+}
+
+static bool is_loopback_diag_dst(int fam, const uint32_t dst[4])
+{
+    if (fam == AF_INET) return (ntohl(dst[0]) >> 24) == 127 || dst[0] == 0;
+    if (dst[0] == 0 && dst[1] == 0 && dst[2] == 0 && ntohl(dst[3]) <= 1) return true;
+    if (dst[0] == 0 && dst[1] == 0 && dst[2] == htonl(0xffff) && (ntohl(dst[3]) >> 24) == 127) return true;
+    return false;
+}
+
+/* Destroys stale established outbound TCP sockets of MV_XRAY_UID via SOCK_DESTROY after deep Doze sleep
+ * so persistent XHTTP/H2/gRPC/Mux streams reconnect immediately on the first packet instead of hanging.
+ * Returns >= 0 (number destroyed, or 0 if none existed), or -1 if SOCK_DESTROY is unsupported. */
+static int destroy_stale_xray_sockets(void)
+{
+    int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
+    if (fd < 0) return -1;
+    struct timeval tv = { .tv_sec = 1 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+
+    enum { MAX_KILL = 128 };
+    struct { uint8_t fam; struct inet_diag_sockid id; } targets[MAX_KILL];
+    int nt = 0;
+    unsigned seq = 1;
+
+    for (int f = 0; f < 2; f++) {
+        uint8_t fam = f ? AF_INET6 : AF_INET;
+        struct { struct nlmsghdr h; struct inet_diag_req_v2 r; } req;
+        memset(&req, 0, sizeof req);
+        req.h.nlmsg_len = NLMSG_LENGTH(sizeof req.r);
+        req.h.nlmsg_type = SOCK_DIAG_BY_FAMILY;
+        req.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+        req.h.nlmsg_seq = seq++;
+        req.r.sdiag_family = fam;
+        req.r.sdiag_protocol = IPPROTO_TCP;
+        /* TCP_ESTABLISHED (1), TCP_SYN_SENT (2), TCP_CLOSE_WAIT (8) */
+        req.r.idiag_states = (1u << 1) | (1u << 2) | (1u << 8);
+        struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+        if (sendto(fd, &req, req.h.nlmsg_len, 0, (struct sockaddr *)&sa, sizeof sa) < 0) continue;
+
+        char buf[8192] __attribute__((aligned(4)));
+        bool done = false;
+        while (!done) {
+            ssize_t r = recv(fd, buf, sizeof buf, 0);
+            if (r < 0) { if (errno == EINTR) continue; break; }
+            if (r == 0) break;
+            int left = (int)r;
+            for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, (unsigned)left); h = NLMSG_NEXT(h, left)) {
+                if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) { done = true; break; }
+                if (h->nlmsg_type != SOCK_DIAG_BY_FAMILY || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct inet_diag_msg))) continue;
+                struct inet_diag_msg *dm = NLMSG_DATA(h);
+                if (dm->idiag_uid != MV_XRAY_UID) continue;
+                if (is_loopback_diag_dst(fam, dm->id.idiag_dst)) continue;
+                if (nt < MAX_KILL) {
+                    targets[nt].fam = fam;
+                    targets[nt].id = dm->id;
+                    nt++;
+                }
+            }
+        }
+    }
+
+    int destroyed = 0, unsupported = 0;
+    for (int i = 0; i < nt; i++) {
+        struct { struct nlmsghdr h; struct inet_diag_req_v2 r; } del;
+        memset(&del, 0, sizeof del);
+        del.h.nlmsg_len = NLMSG_LENGTH(sizeof del.r);
+        del.h.nlmsg_type = SOCK_DESTROY;
+        del.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+        del.h.nlmsg_seq = seq++;
+        del.r.sdiag_family = targets[i].fam;
+        del.r.sdiag_protocol = IPPROTO_TCP;
+        del.r.idiag_states = 0xffffffffu;
+        del.r.id = targets[i].id;
+        struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+        if (sendto(fd, &del, del.h.nlmsg_len, 0, (struct sockaddr *)&sa, sizeof sa) < 0) { unsupported = 1; break; }
+        char ack[256] __attribute__((aligned(4)));
+        ssize_t r = recv(fd, ack, sizeof ack, 0);
+        if (r >= (ssize_t)NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
+            struct nlmsghdr *h = (struct nlmsghdr *)ack;
+            if (h->nlmsg_type == NLMSG_ERROR) {
+                int e = ((struct nlmsgerr *)NLMSG_DATA(h))->error;
+                if (e == 0 || e == -ENOENT) destroyed++;
+                else if (e == -EOPNOTSUPP || e == -EINVAL || e == -EPERM) { unsupported = 1; break; }
+            }
+        }
+    }
+    close(fd);
+    return (nt > 0 && destroyed == 0 && unsupported) ? -1 : destroyed;
+}
+
+static void check_suspend_wake(int64_t *last_gap_ms)
+{
+    int64_t cur = suspend_gap_ms();
+    if (*last_gap_ms > 0 && cur > *last_gap_ms && (cur - *last_gap_ms) >= 45000) {
+        int64_t slept_s = (cur - *last_gap_ms) / 1000;
+        *last_gap_ms = cur;
+        sysdns_invalidate_cache();
+        if (proc_running("xray")) {
+            int k = destroy_stale_xray_sockets();
+            if (k >= 0) {
+                if (k > 0) log_msg("doze wake (%llds suspend): reset %d stale outbound TCP sockets", (long long)slept_s, k);
+            } else {
+                log_msg("doze wake (%llds suspend): SOCK_DESTROY unavailable, refreshing xray", (long long)slept_s);
+                control_submit("dns_refresh");
+            }
+        }
+        return;
+    }
+    if (cur > 0) *last_gap_ms = cur;
+}
+
 /* Drains the socket; returns a bitmask of what changed: 1 = route/rule, 2 = link/address. */
 static int drain(int fd)
 {
     char buf[8192] __attribute__((aligned(4))); int what = 0;
     ssize_t r;
-    while ((r = recv(fd, buf, sizeof buf, MSG_DONTWAIT)) > 0) {
+    for (;;) {
+        r = recv(fd, buf, sizeof buf, MSG_DONTWAIT);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (errno == ENOBUFS) {
+                memset(g_ra_tbl, 0, sizeof g_ra_tbl);
+                what |= 3;   /* netlink socket queue overflowed: force full route + address resync */
+            }
+            break;
+        }
+        if (r == 0) break;
         int left = (int)r;
         for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
             switch (h->nlmsg_type) {
             case RTM_NEWROUTE: case RTM_DELROUTE: case RTM_NEWRULE: case RTM_DELRULE: what |= 1; break;
-            case RTM_NEWLINK: case RTM_DELLINK: case RTM_NEWADDR: case RTM_DELADDR: what |= 2; break;
+            case RTM_NEWLINK: case RTM_DELLINK: what |= 2; break;
+            case RTM_NEWADDR: case RTM_DELADDR:
+                if (ra_addr_changed(h)) what |= 2;
+                break;
             default: what |= 1; break;
             }
         }
@@ -497,6 +716,8 @@ static void monitor_main(int stop_fd)
 {
     int nl = nl_monitor_open();
     g_net_sig_set = false;
+    memset(g_ra_tbl, 0, sizeof g_ra_tbl);
+    int64_t last_suspend_gap = suspend_gap_ms();
     char cur_act[64] = "", cur_up[64] = "";
     if (nl < 0) { log_msg("interface monitor: netlink open failed (%s)", strerror(-nl)); return; }
 
@@ -522,6 +743,7 @@ static void monitor_main(int stop_fd)
         int pr = poll(p, 2, timeout_ms);
         if (pr < 0 && errno != EINTR) break;
         if (p[1].revents) break;
+        check_suspend_wake(&last_suspend_gap);
         if (pr == 0) {
             idle_streak++;
             real_iface_poll(false);
@@ -532,8 +754,9 @@ static void monitor_main(int stop_fd)
             continue;
         }
         if (!(p[0].revents & POLLIN)) continue;
-        idle_streak = 0;
         int what = drain(nl);
+        if (what == 0) continue;                     /* pure IPv6 RA lifetime refresh: stay asleep */
+        idle_streak = 0;
         /* Debounce: a handover emits dozens of messages; act once it goes quiet. */
         for (int absorbed = 0; absorbed < 200; absorbed++) {
             struct pollfd q[2] = { { nl, POLLIN, 0 }, { stop_fd, POLLIN, 0 } };

@@ -501,8 +501,16 @@ static void dump_family_addrs(int fd, int fam, unsigned seq, const char *act_if,
             for (struct rtattr *a = IFA_RTA(ifa); RTA_OK(a, alen); a = RTA_NEXT(a, alen))
                 if (a->rta_type <= IFA_MAX) tb[a->rta_type] = a;
 
+#ifndef IFA_F_OPTIMISTIC
+#define IFA_F_OPTIMISTIC 0x04
+#endif
+#ifndef IFA_F_DADFAILED
+#define IFA_F_DADFAILED  0x08
+#endif
+
             uint32_t fl = tb[IFA_FLAGS] ? *(uint32_t *)RTA_DATA(tb[IFA_FLAGS]) : ifa->ifa_flags;
-            if (fam == AF_INET6 && (fl & IFA_F_TENTATIVE)) continue;
+            /* Preserve RFC 4429 Optimistic DAD own-device IPv6 addresses, while always skipping DADFAILED or pure tentative. */
+            if (fam == AF_INET6 && ((fl & IFA_F_DADFAILED) || ((fl & IFA_F_TENTATIVE) && !(fl & IFA_F_OPTIMISTIC)))) continue;
 
             struct rtattr *pa = tb[IFA_LOCAL] ? tb[IFA_LOCAL] : tb[IFA_ADDRESS];
             if (!pa) continue;
@@ -814,6 +822,8 @@ static void build_tproxy_mangle(ipt_tx *t, bool v6, int port, const tp_policy *p
     NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_EXCLUDE_APP")));
     /* 3. Interface exclusions & networkMode BEFORE DNS capture so non-proxied networks keep native DNS. */
     NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.out_if = "lo", .target = MVT_RETURN)));
+    NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.out_if = "ipsec+", .target = MVT_RETURN)));
+    NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.out_if = "v4-ipsec+", .target = MVT_RETURN)));
     for (int i = 0; i < p->n_bypass; i++)
         NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.out_if = p->bypass[i], .target = MVT_RETURN)));
     if (p->mode == 1) {
@@ -908,6 +918,8 @@ static void add_v6_block_filter(ipt_tx *t, const tp_policy *p, bool dns6_tproxie
     NOP(ipt_append(t, TP_V6BLK_CHAIN, &SPEC(.gid_owner = true, .gid_lo = MV_XRAY_UID, .gid_hi = MV_XRAY_UID, .target = MVT_RETURN)));
     NOP(ipt_append(t, TP_V6BLK_CHAIN, &SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_EXCLUDE_APP")));
     NOP(ipt_append(t, TP_V6BLK_CHAIN, &SPEC(.out_if = "lo", .target = MVT_RETURN)));
+    NOP(ipt_append(t, TP_V6BLK_CHAIN, &SPEC(.out_if = "ipsec+", .target = MVT_RETURN)));
+    NOP(ipt_append(t, TP_V6BLK_CHAIN, &SPEC(.out_if = "v4-ipsec+", .target = MVT_RETURN)));
     NOP(ipt_append(t, TP_V6BLK_CHAIN, &SPEC(.dst = "::1/128", .target = MVT_RETURN)));
     NOP(ipt_append(t, TP_V6BLK_CHAIN, &SPEC(.dst = "fe80::/10", .target = MVT_RETURN)));
     NOP(ipt_append(t, TP_V6BLK_CHAIN, &SPEC(.dst = "ff00::/8", .target = MVT_RETURN)));
@@ -945,11 +957,50 @@ static void add_v6_block_filter(ipt_tx *t, const tp_policy *p, bool dns6_tproxie
 
 /* ====================================== live address / hotspot monitor === */
 
+static void ensure_tproxy_hooks_and_rules_locked(void)
+{
+    if (!nl_rule_exists(AF_INET, TP_PREF, true, PROXY_MARK, TP_TABLE)) {
+        (void)nl_route_add_local_default(AF_INET, TP_TABLE);
+        tp_mark_rule(AF_INET, true);
+        log_msg("tproxy: restored missing IPv4 policy rule (pref %d -> table %d)", TP_PREF, TP_TABLE);
+    }
+    if (g_tp_have6 && !nl_rule_exists(AF_INET6, TP_PREF, true, PROXY_MARK, TP_TABLE)) {
+        (void)nl_route_add_local_default(AF_INET6, TP_TABLE);
+        tp_mark_rule(AF_INET6, true);
+        log_msg("tproxy: restored missing IPv6 policy rule (pref %d -> table %d)", TP_PREF, TP_TABLE);
+    }
+    for (int f = 0; f < 2; f++) {
+        if (f && !g_tp_have6) continue;
+        int fam = f ? AF_INET6 : AF_INET;
+        ipt_tx *t = ipt_tx_begin(fam, "mangle");
+        if (!t) continue;
+        ipt_spec jpre = SPEC(.target = MVT_JUMP, .jump_chain = TP_PRE_CHAIN);
+        ipt_spec jout = SPEC(.target = MVT_JUMP, .jump_chain = TP_OUT_CHAIN);
+        bool dirty = false;
+        if (ipt_check(t, "PREROUTING", &jpre) != 0) { NOP(ipt_insert(t, "PREROUTING", 1, &jpre)); dirty = true; }
+        if (ipt_check(t, "OUTPUT", &jout) != 0) { NOP(ipt_append(t, "OUTPUT", &jout)); dirty = true; }
+        if (dirty) {
+            if (ipt_tx_commit(t) == 0)
+                log_msg("tproxy: restored missing %s mangle hooks", f ? "v6" : "v4");
+        } else {
+            ipt_tx_abort(t);
+        }
+    }
+}
+
 static void refresh_dynamic_locked(void)
 {
     if (!g_tp_active) return;
+    ensure_tproxy_hooks_and_rules_locked();
     tp_dyn_t cur;
     collect_dyn(&cur);
+
+    if (g_tp_tether) {
+        for (int i = 0; i < cur.nhs; i++) {
+            unsigned hidx = if_nametoindex(cur.hs[i]);
+            if (hidx) tether_scrub_offload_tc(hidx);
+        }
+    }
 
     bool v4_changed = cur.n4 != g_dyn.n4 || memcmp(cur.v4, g_dyn.v4, (size_t)cur.n4 * sizeof cur.v4[0]) != 0;
     bool v6_changed = cur.n6 != g_dyn.n6 || memcmp(cur.v6, g_dyn.v6, (size_t)cur.n6 * sizeof cur.v6[0]) != 0;
@@ -1042,12 +1093,38 @@ static int tcp_probe_once(int timeout_ms)
     return rc;
 }
 
+/* true once a UDP socket is bound on `port` (any address, v4 or v6 table). */
+static bool udp_listening(int port)
+{
+    static const char *files[2] = { "/proc/net/udp", "/proc/net/udp6" };
+    char want[8];
+    snprintf(want, sizeof want, ":%04X", port);
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(files[i], "re");
+        if (!f) continue;
+        char line[512], local[80], rem[80], st[8];
+        bool hit = false;
+        if (!fgets(line, sizeof line, f)) { fclose(f); continue; }
+        while (fgets(line, sizeof line, f)) {
+            if (sscanf(line, "%*s %79s %79s %7s", local, rem, st) != 3) continue;
+            size_t l = strlen(local);
+            if (l > 5 && !strcmp(local + l - 5, want)) { hit = true; break; }
+        }
+        fclose(f);
+        if (hit) return true;
+    }
+    return false;
+}
+
 int tproxy_selftest(int port)
 {
     int64_t t0 = u_mono_ms();
-    while (!tcp_listening(port)) {
-        if (u_mono_ms() - t0 > 4000) { log_msg("tproxy self-test: nothing listens on :%d", port); return -1; }
-        u_msleep(100);
+    while (!tcp_listening(port) || !udp_listening(port)) {
+        if (u_mono_ms() - t0 > 4000) {
+            log_msg("tproxy self-test: listener incomplete on :%d (tcp=%d udp=%d)", port, tcp_listening(port), udp_listening(port));
+            return -1;
+        }
+        u_msleep(50);
     }
     for (int attempt = 0; attempt < 2; attempt++) {
         int64_t t1 = u_mono_ms();
@@ -1169,7 +1246,13 @@ int tproxy_apply(int port, const tp_policy *p)
         if (rc < 0) log_msg("tproxy: v6 filter commit failed: %s", strerror(-rc));
     }
 
-    if (p->tether) tp_reply_sync(&g_dyn);
+    if (p->tether) {
+        for (int i = 0; i < g_dyn.nhs; i++) {
+            unsigned hidx = if_nametoindex(g_dyn.hs[i]);
+            if (hidx) tether_scrub_offload_tc(hidx);
+        }
+        tp_reply_sync(&g_dyn);
+    }
     g_tp_active = true;
     log_msg("tproxy: applied on port %d (v4 rev%d, v6 %s, local v4=%d v6=%d, hotspot=%d, connmark fast path v4=%d v6=%d)",
             port, rev4, dns6_ok ? (p->ipv6 ? "enabled" : "dns-only") : "off",

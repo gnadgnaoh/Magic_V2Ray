@@ -12,8 +12,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+extern char **environ;
 
 #define BPF_CONFIG   RUN_DIR "/bpf2socks.json"
 #define BPF_PIDFILE  RUN_DIR "/bpf2socks.pid"
@@ -128,10 +132,12 @@ static bool write_config(const char *token, const bpf_policy *p)
     json_list(f, "bypassPrivateCidrsV4", p->skip4, p->n4);
     json_list(f, "bypassPrivateCidrsV6", p->skip6, p->n6);
     if (p->n_hotspot > 0) json_list(f, "hotspotInterfaces", p->hotspot, p->n_hotspot);
-    /* xray (the loop guard) and radio, then Exclude apps. NOT uid 0: netd runs there, and it sends the system DNS (:53)
-     * and Android Private DNS (DoT :853) of every app; bypassing root let both leave outside xray. The root helpers
-     * that must reach the real network (dnsjson, tcping, probe xray) already switch to MV_XRAY_UID first. */
-    fprintf(f, "  \"policy\": { \"mode\": 2, \"bypassUids\": [%u,1001", (unsigned)MV_XRAY_UID);
+    /* xray (the loop guard), radio (1001), 464xlat clatd (1029), tethering dnsmasq (1052 when hotspot proxy is off),
+     * then Exclude apps. NOT uid 0: netd runs there, and it sends the system DNS (:53) and Android Private DNS (DoT :853)
+     * of every app; bypassing root let both leave outside xray. The root helpers that must reach the real network
+     * (dnsjson, tcping, probe xray) already switch to MV_XRAY_UID first. */
+    fprintf(f, "  \"policy\": { \"mode\": 2, \"bypassUids\": [%u,1001,1029%s",
+            (unsigned)MV_XRAY_UID, p->n_hotspot > 0 ? "" : ",1052");
     static uint32_t uids[BPF_MAX_UIDS];
     int n = exclude_uids(uids, BPF_MAX_UIDS);
     for (int i = 0; i < n; i++) fprintf(f, ",%u", (unsigned)uids[i]);
@@ -174,6 +180,29 @@ void bpf_stop(void)
 
 bool bpf_running_with(const char *token) { return proc_running("bpf2socks") && !strcmp(token, g_token); }
 
+static bool bpf_bridge_listening(void)
+{
+    static const char *const files[2] = { "/proc/net/tcp", "/proc/net/tcp6" };
+    char want[8];
+    snprintf(want, sizeof want, ":%04X", BPF_PORT);
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(files[i], "re");
+        if (!f) continue;
+        char line[512], local[80], rem[80], st[8];
+        bool hit = false;
+        if (fgets(line, sizeof line, f)) {
+            while (fgets(line, sizeof line, f)) {
+                if (sscanf(line, "%*s %79s %79s %7s", local, rem, st) != 3) continue;
+                size_t l = strlen(local);
+                if (l > 5 && !strcmp(local + l - 5, want) && !strcmp(st, "0A")) { hit = true; break; }
+            }
+        }
+        fclose(f);
+        if (hit) return true;
+    }
+    return false;
+}
+
 int bpf_start(const char *token, const bpf_policy *p)
 {
     char bin[300]; bin_path(bin, sizeof bin);
@@ -185,21 +214,47 @@ int bpf_start(const char *token, const bpf_policy *p)
     cleanup_run();
     token6_route(true, p->ipv6);                           /* before the hooks attach */
 
+    int n = 0; while (environ[n]) n++;
+    char **env = malloc((size_t)(n + 2) * sizeof *env);
+    if (!env) { token6_route(false, false); return -1; }
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        if (!strncmp(environ[i], "LD_PRELOAD=", 11) || !strncmp(environ[i], "LD_LIBRARY_PATH=", 16)) continue;
+        env[m++] = environ[i];
+    }
+    env[m] = NULL;
+
+    pid_t parent_pid = getpid();
     pid_t pid = fork();
-    if (pid < 0) { token6_route(false, false); return -1; }
+    if (pid < 0) { free(env); token6_route(false, false); return -1; }
     if (pid == 0) {
         setsid();
+        struct rlimit rl_nofile = { 65536, 65536 };
+        (void)setrlimit(RLIMIT_NOFILE, &rl_nofile);
+        struct rlimit rl_memlock = { RLIM_INFINITY, RLIM_INFINITY };
+        (void)setrlimit(RLIMIT_MEMLOCK, &rl_memlock);
         (void)mv_oom_protect(0);
         if (setgid(BPF_GID) != 0) _exit(126);
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent_pid) _exit(0);
         if (log_fd() >= 0) { dup2(log_fd(), 1); dup2(log_fd(), 2); }
         char *argv[] = { bin, "--start", "--config", BPF_CONFIG, "--pid", BPF_PIDFILE, NULL };
-        execv(bin, argv);
+        execve(bin, argv, env);
         _exit(127);
     }
+    free(env);
     g_stopping = 0;
     if (proc_track_pid(pid, "bpf2socks", bpf_exited) != 0) { kill(pid, SIGKILL); token6_route(false, false); return -1; }
-    /* no readiness signal: a bridge that cannot attach exits at once */
-    u_msleep(1500);
+    /* Fast readiness poll (25 ms ticks, up to 1500 ms) for bridge TCP listener + optional hotspot tc pins. */
+    for (int i = 0; i < 60; i++) {
+        if (!proc_running("bpf2socks")) break;
+        if (bpf_bridge_listening() &&
+            (p->n_hotspot <= 0 || (access(BPF_PIN_DIR "/tc_ingress", F_OK) == 0 && access(BPF_PIN_DIR "/tc_egress", F_OK) == 0))) {
+            u_msleep(25);
+            break;
+        }
+        u_msleep(25);
+    }
     if (!proc_running("bpf2socks")) { log_msg("bpf2socks did not start"); bpf_stop(); return -1; }
     snprintf(g_token, sizeof g_token, "%s", token);
     log_msg("bpf2socks started with pid %d", (int)pid);

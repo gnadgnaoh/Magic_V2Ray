@@ -97,6 +97,8 @@ static bool g_guard_valid, g_guard_built_on;                 /* the chain in the
 static char g_guard_sig[MAX_IF * (IF_NAMESIZE + 1) + 1];     /* the interfaces the guard chain was last built for */
 static unsigned g_failed[MAX_IF];                            /* ifindexes whose attach failed (reported once) */
 static bool g_pin_warned;
+static bool g_boot_swept;
+#define OFFLOAD_ORIG_FILE RUN_DIR "/tether_offload.orig"
 
 /* ================================================================ tc over netlink === */
 
@@ -285,6 +287,130 @@ static void detach_idx(unsigned ifindex, bool drop_qdisc)
     if (drop_qdisc) clsact_drop_if_empty(ifindex);
 }
 
+static bool prog_id_is_android_tether_offload(unsigned id)
+{
+    union bpf_attr a; memset(&a, 0, sizeof a);
+    a.prog_id = id;
+    int fd = (int)bpf_sys(BPF_PROG_GET_FD_BY_ID, &a, sizeof a);
+    if (fd < 0) return false;
+    struct bpf_prog_info info; memset(&info, 0, sizeof info);
+    memset(&a, 0, sizeof a);
+    a.info.bpf_fd = fd; a.info.info_len = sizeof info; a.info.info = (uint64_t)(uintptr_t)&info;
+    int rc = (int)bpf_sys(BPF_OBJ_GET_INFO_BY_FD, &a, sizeof a);
+    close(fd);
+    if (rc != 0) return false;
+    char nm[sizeof info.name + 1];
+    memcpy(nm, info.name, sizeof info.name);
+    nm[sizeof info.name] = 0;
+    return strstr(nm, "tether") != NULL || strstr(nm, "offload") != NULL;
+}
+
+/* Detach Android's clsact ingress tether-offload BPF filters (prio 1/2) on a hotspot interface
+ * so tethered packets reach Linux Netfilter (TPROXY/TUN) and bpf2socks (prio 31990). */
+void tether_scrub_offload_tc(unsigned ifindex)
+{
+    if (!ifindex) return;
+    tcreq r;
+    req_init(&r, RTM_GETTFILTER, NLM_F_DUMP, ifindex, TC_PARENT_IN);
+    int fd = nl_sock();
+    if (fd < 0) return;
+    if (nl_send(fd, &r) < 0) { close(fd); return; }
+
+    struct { uint32_t handle, info; } targets[8];
+    int nt = 0;
+    unsigned char *buf = malloc(16384);
+    if (!buf) { close(fd); return; }
+
+    for (;;) {
+        ssize_t n = recv(fd, buf, 16384, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        int left = (int)n;
+        bool done = false;
+        for (struct nlmsghdr *h = (void *)buf; NLMSG_OK(h, (unsigned)left); h = NLMSG_NEXT(h, left)) {
+            if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) { done = true; break; }
+            if (h->nlmsg_type != RTM_NEWTFILTER || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct tcmsg))) continue;
+            struct tcmsg *m = NLMSG_DATA(h);
+            uint32_t prio = m->tcm_info >> 16;
+            if (prio == TC_PRIO || !m->tcm_handle) continue;
+            unsigned id = 0, chain = 0;
+            bool bpf_kind = false, match_name = false;
+            int al = (int)h->nlmsg_len - (int)NLMSG_LENGTH(sizeof *m);
+            for (struct rtattr *a = TCA_RTA(m); RTA_OK(a, al); a = RTA_NEXT(a, al)) {
+                if (a->rta_type == TCA_CHAIN && RTA_PAYLOAD(a) == sizeof chain) memcpy(&chain, RTA_DATA(a), sizeof chain);
+                if (a->rta_type == TCA_KIND && RTA_PAYLOAD(a) >= 3 && !memcmp(RTA_DATA(a), "bpf", 3)) bpf_kind = true;
+                if (a->rta_type != TCA_OPTIONS) continue;
+                int ol = RTA_PAYLOAD(a);
+                for (struct rtattr *o = RTA_DATA(a); RTA_OK(o, ol); o = RTA_NEXT(o, ol)) {
+                    if (o->rta_type == TCA_BPF_ID && RTA_PAYLOAD(o) == sizeof id) memcpy(&id, RTA_DATA(o), sizeof id);
+                    if (o->rta_type == TCA_BPF_NAME && RTA_PAYLOAD(o) > 0) {
+                        const char *bn = (const char *)RTA_DATA(o);
+                        if (strstr(bn, "tether") || strstr(bn, "offload")) match_name = true;
+                    }
+                }
+            }
+            if (chain || !bpf_kind) continue;
+            if ((match_name || (id && prog_id_is_android_tether_offload(id))) && nt < 8) {
+                targets[nt].handle = m->tcm_handle;
+                targets[nt].info = m->tcm_info;
+                nt++;
+            }
+        }
+        if (done) break;
+    }
+    free(buf);
+    close(fd);
+
+    for (int i = 0; i < nt; i++) {
+        tcreq del;
+        req_init(&del, RTM_DELTFILTER, NLM_F_ACK, ifindex, TC_PARENT_IN);
+        del.m.tcm_handle = targets[i].handle;
+        del.m.tcm_info = targets[i].info;
+        if (tc_txn(&del) == 0)
+            LOGD("tether: detached Android offload tc filter (prio %u) on ifindex %u", targets[i].info >> 16, ifindex);
+    }
+}
+
+void tether_offload_set(bool disable)
+{
+    if (access("/system/bin/settings", X_OK) != 0) return;
+    if (disable) {
+        if (!u_exists(OFFLOAD_ORIG_FILE)) {
+            char prev[64] = "";
+            FILE *f = popen("/system/bin/settings get global tether_offload_disabled 2>/dev/null", "r");
+            if (f) {
+                if (fgets(prev, sizeof prev, f)) u_trim(prev);
+                pclose(f);
+            }
+            if (!prev[0]) snprintf(prev, sizeof prev, "null");
+            u_write(OFFLOAD_ORIG_FILE, prev);
+            if (strcmp(prev, "1") != 0) {
+                char *argv[] = { "/system/bin/settings", "put", "global", "tether_offload_disabled", "1", NULL };
+                u_run(argv);
+            }
+        }
+        char names[MAX_IF][IF_NAMESIZE]; unsigned idxs[MAX_IF];
+        int n;
+        pthread_mutex_lock(&g_mu);
+        n = detect(names, idxs, MAX_IF);
+        pthread_mutex_unlock(&g_mu);
+        for (int i = 0; i < n; i++) tether_scrub_offload_tc(idxs[i]);
+    } else {
+        char prev[64];
+        if (u_read(OFFLOAD_ORIG_FILE, prev, sizeof prev) > 0) {
+            u_trim(prev);
+            if (!strcmp(prev, "0")) {
+                char *argv[] = { "/system/bin/settings", "put", "global", "tether_offload_disabled", "0", NULL };
+                u_run(argv);
+            } else if (!strcmp(prev, "null")) {
+                char *argv[] = { "/system/bin/settings", "delete", "global", "tether_offload_disabled", NULL };
+                u_run(argv);
+            }
+        }
+        unlink(OFFLOAD_ORIG_FILE);
+    }
+}
+
 /* ================================================================ interface preparation === */
 
 static void sys_get(const char *path, char *out, size_t cap)
@@ -327,10 +453,14 @@ static int detect(char names[][IF_NAMESIZE], unsigned *idxs, int max)
     struct if_nameindex *all = if_nameindex();
     int n = 0;
     if (!all) return 0;
+    char act_if[IF_NAMESIZE] = "";
+    if (get_active_interface(act_if, sizeof act_if) < 0) act_if[0] = 0;
     nl_deftbl dt;
     nl_deftbl_load(&dt);                       /* one route dump for every interface */
     for (struct if_nameindex *i = all; i->if_index && n < max; i++) {
-        if (!is_tether_name(i->if_name) || !strcmp(i->if_name, TUN_NAME)) continue;
+        bool match = is_tether_name(i->if_name) ||
+                     (!strcmp(i->if_name, "wlan0") && act_if[0] && strcmp(act_if, "wlan0") != 0);
+        if (!match || !strcmp(i->if_name, TUN_NAME)) continue;
         if (is_upstream(&dt, i->if_index)) continue;
         snprintf(names[n], IF_NAMESIZE, "%s", i->if_name);
         idxs[n++] = i->if_index;
@@ -507,6 +637,7 @@ static int attach_new(const char *name, unsigned idx, int in_fd, int out_fd, boo
     if (s_in == 2 || s_out == 2) { if (!quiet) log_msg("tether: %s: our tc slot (prio %u) is held by another filter, not touching it", name, TC_PRIO); return -EBUSY; }
     int rc = clsact_ensure(idx, &a.qdisc_ours);
     if (rc < 0) { if (!quiet) log_msg("tether: %s: clsact failed: %s", name, strerror(-rc)); return rc; }
+    tether_scrub_offload_tc(idx);
     prep_iface(&a);
     if ((rc = filter_add(idx, TC_PARENT_IN, in_fd, PROG_IN)) < 0 || (rc = filter_add(idx, TC_PARENT_OUT, out_fd, PROG_OUT)) < 0) {
         if (!quiet) log_msg("tether: %s: attaching the tc filters failed: %s", name, strerror(-rc));
@@ -539,6 +670,7 @@ static int sync_all(void)
         if (!seen) g_failed[i] = 0;
     }
     for (int j = 0; j < n; j++) {
+        tether_scrub_offload_tc(idxs[j]);
         if (att_find(names[j]) >= 0 || g_natt >= MAX_IF) continue;
         if (in_fd < 0) {
             in_fd = prog_open_pin(BPF_PIN_DIR "/tc_ingress");
@@ -596,7 +728,9 @@ int tether_start(void)
 void tether_stop(void)
 {
     pthread_mutex_lock(&g_mu);
-    bool stale = g_started || u_exists(MARKER);
+    /* prepare_stub_dir() wipes RUN_DIR on daemon boot, so the first stop pass always sweeps orphaned tc slots. */
+    bool stale = g_started || !g_boot_swept || u_exists(MARKER);
+    g_boot_swept = true;
     g_started = false;
     if (stale) {
         for (int i = g_natt - 1; i >= 0; i--) att_drop(i, true);

@@ -342,10 +342,11 @@ const FAKEDNS_POOL_V6 = "2001:2::/48";
 
 // dns.fakedns entries for the current settings.
 function buildFakeDnsPools(settings) {
-    return [
-        { ipPool: FAKEDNS_POOL_V4, poolSize: 65535 },
-        { ipPool: FAKEDNS_POOL_V6, poolSize: 65535 },
-    ];
+    const pools = [{ ipPool: FAKEDNS_POOL_V4, poolSize: 65535 }];
+    if (settings && settings.enableIPv6 === true) {
+        pools.push({ ipPool: FAKEDNS_POOL_V6, poolSize: 65535 });
+    }
+    return pools;
 }
 
 // Foreign DNS field default: every LEGACY_DNS entry, comma-separated.
@@ -542,8 +543,7 @@ function isPlainTrojanUri(uri) {
 // (prevTag null), makes it dial the network itself with the `direct` sockopt. A hop that
 // dials through another outbound neither resolves nor races addresses on its own, so it
 // keeps only the dialerProxy (and options such as fragment).
-function _setChainDialer(o, prevTag, settings) {
-    const so = o.streamSettings.sockopt;
+function _applyChainSockopt(so, prevTag, settings) {
     if (prevTag === null) {
         delete so.dialerProxy;
         Object.assign(so, directSockopt(settings));
@@ -555,6 +555,16 @@ function _setChainDialer(o, prevTag, settings) {
         delete so.tcpFastOpen;
         delete so.tcpCongestion;
         so.dialerProxy = prevTag;
+    }
+}
+
+function _setChainDialer(o, prevTag, settings) {
+    _applyChainSockopt(o.streamSettings.sockopt, prevTag, settings);
+    // XHTTP separate download stream has its own streamSettings/sockopt and must also traverse the chain hop.
+    const dl = o.streamSettings && o.streamSettings.xhttpSettings && o.streamSettings.xhttpSettings.downloadSettings;
+    if (dl && typeof dl === "object") {
+        dl.sockopt = dl.sockopt || {};
+        _applyChainSockopt(dl.sockopt, prevTag, settings);
     }
 }
 
@@ -1202,7 +1212,8 @@ function _buildOutboundDnsServers(settings) {
             address: entry,
             purpose: ["outbound"],
             timeoutMs: 3000,
-            skipFallback: true
+            skipFallback: true,
+            serveStale: true
         });
     });
     return servers;
@@ -1357,7 +1368,7 @@ function _resolveSni(explicitSni, transportHost, serverAddr) {
 }
 
 // Unified transport + TLS/REALITY builder shared by VMess, VLESS, Trojan, and Shadowsocks.
-function _populateStreamSettings(streamSettings, opts, proto, serverAddr) {
+function _populateStreamSettings(streamSettings, opts, proto, serverAddr, settings) {
     let net = String(opts.net || "tcp").trim().toLowerCase();
     const sec = String(opts.security || "none").trim().toLowerCase();
 
@@ -1388,7 +1399,15 @@ function _populateStreamSettings(streamSettings, opts, proto, serverAddr) {
         }
     } else if (net === "kcp") {
         // Xray-core KCPConfig ignores header/seed; obfuscation & header live in finalmask.udp (mkcp-legacy).
-        streamSettings.kcpSettings = {};
+        streamSettings.kcpSettings = {
+            mtu: 1350,
+            tti: 50,
+            uplinkCapacity: 12,
+            downlinkCapacity: 100,
+            congestion: false,
+            readBufferSize: 2,
+            writeBufferSize: 2
+        };
         const udpMasks = [];
         udpMasks.push(opts.seed
             ? { type: "mkcp-legacy", settings: { value: opts.seed } }
@@ -1423,8 +1442,20 @@ function _populateStreamSettings(streamSettings, opts, proto, serverAddr) {
         if (opts.mode && opts.mode !== "auto") xhttpSettings.mode = opts.mode;
         if (opts.extra) {
             try {
-                Object.assign(xhttpSettings, typeof opts.extra === "string" ? JSON.parse(opts.extra) : opts.extra);
+                const parsed = typeof opts.extra === "string" ? JSON.parse(opts.extra) : opts.extra;
+                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                    const ext = (parsed.extra && typeof parsed.extra === "object" && !Array.isArray(parsed.extra) && Object.keys(parsed).length === 1)
+                        ? parsed.extra
+                        : parsed;
+                    Object.assign(xhttpSettings, ext);
+                }
             } catch (e) {}
+        }
+        if (xhttpSettings.downloadSettings && typeof xhttpSettings.downloadSettings === "object") {
+            xhttpSettings.downloadSettings.sockopt = Object.assign(
+                directSockopt(settings),
+                xhttpSettings.downloadSettings.sockopt || {}
+            );
         }
         streamSettings.xhttpSettings = xhttpSettings;
     } else if (net === "grpc") {
@@ -1493,6 +1524,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                 tag: "proxy",
                 protocol: "vmess",
                 settings: {
+                    packetEncoding: "xudp",
                     vnext: [{
                         address: vmessHost,
                         port: +c.port,
@@ -1528,7 +1560,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                 sid: c.sid || "",
                 spx: c.spx || "",
                 pqv: c.pqv || ""
-            }, "vmess", vmessHost);
+            }, "vmess", vmessHost, settings);
         }
         else if (uri.startsWith('vless://') || uri.startsWith('trojan://')) {
             const proto = uri.startsWith('vless://') ? 'vless' : 'trojan';
@@ -1575,7 +1607,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                 spx: p.get('spx') || '',
                 pqv: p.get('pqv') || '',
                 params: p
-            }, proto, host);
+            }, proto, host, settings);
         }
         else if (uri.startsWith('ss://') || uri.startsWith('shadowsocks://')) {
             const schemeEnd = uri.indexOf('://') + 3;
@@ -1667,7 +1699,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                         spx: ssParams.get('spx') || '',
                         pqv: ssParams.get('pqv') || '',
                         params: ssParams
-                    }, "shadowsocks", ssHost);
+                    }, "shadowsocks", ssHost, settings);
                 } else {
                     const pluginStr = ssParams.get('plugin');
                     if (pluginStr) {
@@ -1691,7 +1723,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                                 host: pOpts.host || '',
                                 path: pOpts.path || '/',
                                 sni: pOpts.sni || pOpts.host || ssHost
-                            }, "shadowsocks", ssHost);
+                            }, "shadowsocks", ssHost, settings);
                         } else if (pluginName === 'obfs-local' || pluginName === 'simple-obfs') {
                             const obfsMode = String(pOpts.obfs || '').toLowerCase();
                             if (obfsMode === 'http') {
@@ -1701,7 +1733,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                                     headerType: 'http',
                                     host: pOpts['obfs-host'] || '',
                                     path: pOpts['obfs-uri'] || '/'
-                                }, "shadowsocks", ssHost);
+                                }, "shadowsocks", ssHost, settings);
                             } else if (obfsMode === 'tls') {
                                 throw new Error('SIP003 simple-obfs tls mode is not supported by Xray-core');
                             }
@@ -1787,6 +1819,8 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                 hyFm.quicParams = { congestion: 'brutal' };
                 if (bwDown) hyFm.quicParams.brutalDown = bwDown;
                 if (bwUp) hyFm.quicParams.brutalUp = bwUp;
+            } else {
+                hyFm.quicParams = { congestion: 'bbr' };
             }
 
             const hyUdp = [];
@@ -1960,7 +1994,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
             enabled: true,
             concurrency: muxConc > 0 ? muxConc : 8,
             xudpConcurrency: 8,
-            xudpProxyUDP443: "reject"
+            xudpProxyUDP443: "allow"
         };
     } else if (settings.mux && !isDirectOnly && !muxDisallowed) {
         const hasFlow = outbound.protocol === 'vless' && !!(outbound.settings?.vnext?.[0]?.users?.[0]?.flow);
@@ -1968,7 +2002,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
             enabled: true,
             concurrency: hasFlow ? -1 : muxConc,
             xudpConcurrency: muxConc,
-            xudpProxyUDP443: "reject"
+            xudpProxyUDP443: "allow"
         };
     }
 
@@ -2120,6 +2154,19 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
     const fullConfig = {
         log: { 
             loglevel: settings.loglevel || "none" 
+        },
+        policy: {
+            levels: {
+                "0": {
+                    bufferSize: (() => { const b = parseInt(settings.bufferSize, 10); return (Number.isInteger(b) && b >= 4 && b <= 4096) ? b : 64; })(),
+                    statsUserUplink: false,
+                    statsUserDownlink: false
+                },
+                "1": {
+                    bufferSize: 4,
+                    connIdle: 30
+                }
+            }
         }, 
         dns: {
             hosts: buildDnsHosts(settings),
@@ -2222,7 +2269,26 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
                     "response": { "type": "http" }
                 }
             },
-            ...(hijackDns ? [{ "protocol": "dns", "tag": "dns-out" }] : []),
+            ...(hijackDns ? [{
+                "protocol": "dns",
+                "tag": "dns-out",
+                "settings": {
+                    "userLevel": 1,
+                    "rewriteNetwork": "tcp",
+                    "rewriteAddress": "1.1.1.1",
+                    "rewritePort": 53,
+                    "rules": [
+                        { "action": "hijack", "qType": "1,28" },
+                        ...(useFakeIp ? [{ "action": "return", "qType": "64,65" }] : []),
+                        { "action": "direct" }
+                    ]
+                },
+                "streamSettings": {
+                    "sockopt": (settings.dnsViaProxy && !isDirectOnly)
+                        ? { "dialerProxy": "proxy" }
+                        : directSockopt(settings)
+                }
+            }] : []),
             ...ruleNodes.outbounds,
             ...extOuts.outbounds,
             ...policyGroups.outbounds

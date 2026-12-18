@@ -61,12 +61,14 @@ int  bpf_start(const char *token, const bpf_policy *p);
 void bpf_stop(void);
 int  exclude_uids(uint32_t *out, int max);             /* exclude.c */
 
-/* tether.c - hotspot clients under the bpf2socks engine: tc filters, reply routes, forward guard */
+/* tether.c - hotspot clients under the bpf2socks engine + hardware/BPF tether offload management */
 const char *const *tether_selectors(int *n);   /* interface names/prefixes ("ap+") treated as hotspot interfaces */
 void tether_guard(bool on);                    /* reject forwarded traffic except through attached hotspot interfaces */
 int  tether_start(void);                       /* after the bridge is up; 0, or -1 when its tc programs are missing */
 void tether_stop(void);                        /* detach everything; the guard stays until tether_guard(false) */
 void tether_net_event(void);                   /* link/address change (from the iface.c netlink thread, no g_lock) */
+void tether_offload_set(bool disable);         /* save/disable/restore Android tether_offload_disabled + scrub offload TC BPF */
+void tether_scrub_offload_tc(unsigned ifindex);/* detach Android prog_offload_schedcls_tether_* from clsact ingress */
 
 /* tproxy.c - the "tproxy" root engine (kernel xt_TPROXY + policy routing to lo) */
 #define TPROXY_PORT    810          /* default dokodemo-door TPROXY inbound port (helper.js) */
@@ -110,6 +112,7 @@ bool run_app_main(const char *apk, const char *cls, const char *arg1, const char
 /* sysdns.c - dynamic localdns bridge (MV_DNS_SYSTEM_FD <-> SystemDnsMain app_process) */
 void sysdns_attach(int xray_fd);
 void sysdns_detach(bool stop_app);
+void sysdns_invalidate_cache(void);
 bool sysdns_refresh_via_pipe(const char *cfg_path, const char *helper_path, char *res, size_t cap);
 
 /* latency.c */
