@@ -50,9 +50,9 @@ import java.util.concurrent.TimeUnit;
 final class UpdateChecker {
 
     /** Stable builds. */
-    static final String UPDATE_URL = "https://raw.githubusercontent.com/vincentng295/magic-v2ray-site/refs/heads/main/update.json";
-    /** Alpha builds (versionName "x-alpha-build-<hash>", stamped by CI on the alpha branch only). */
-    static final String ALPHA_UPDATE_URL = "https://raw.githubusercontent.com/vincentng295/Magic_V2Ray/refs/heads/alpha-build/update.json";
+    static final String UPDATE_URL = "https://github.com/gnadgnaoh/Magic_V2Ray/releases/latest/download/update.json";
+    /** Alpha builds (tracked by same latest personal release feed on this fork). */
+    static final String ALPHA_UPDATE_URL = "https://github.com/gnadgnaoh/Magic_V2Ray/releases/latest/download/update.json";
     private static final String ALPHA_PREFIX = "x-alpha-build-";
 
     /**

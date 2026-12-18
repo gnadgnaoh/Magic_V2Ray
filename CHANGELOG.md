@@ -1,3 +1,11 @@
+# Magic V2Ray v7.1.3-personal (Stable Personal)
+
+## Highlights
+- **3 Root Engines**: `TUN`, native `TPROXY` (`xt_TPROXY` + RFC 4429 Optimistic DAD + self-healing `ip rule` / `mangle` hooks + TCP/UDP self-test), and `bpf2socks` (25 ms fast-ready polling, `RLIMIT_MEMLOCK` + sanitized env).
+- **Memory & Runtime Optimization**: Dynamic `GOMEMLIMIT` scaled to device RAM (Root & Non-Root), `sysdns` C-side DNS cache + 20s idle `app_process` JVM reaper (~35–55 MB RAM saved), `arm64` 64 KB bufferSize policy + 30s `dns-out` idle reclamation, O(1) `NETLINK_SOCK_DIAG` per-app UID lookup (with `/proc/net` fallback).
+- **Networking, Protocols & DNS**: 1-bit `CONNMARK` O(1) fast-path for TUN & TPROXY, `TCPMSS --clamp-mss-to-pmtu` (`0xffff`) bidirectional clamping, low-latency TCP sysctl save/restore (`tcp_slow_start_after_idle=0`, `tcp_notsent_lowat=16384`, `tcp_fastopen=3`, BBR when supported), outbound keep-alive tuning, XHTTP `downloadSettings` `sockopt` & proxy-chain propagation, persistent `XRAY_XUDP_BASEKEY` + VMess `packetEncoding: "xudp"` + Mux `xudpProxyUDP443: "allow"`, FakeDNS IPv6 pool gating, `serveStale` outbound DNS, Hysteria2 BBR & mKCP defaults, and TCP rewrite for non-A/AAAA DNS queries (`SRV`/`TXT`/`MX`/`HTTPS`).
+- **Carrier, Hotspot, Doze & Battery Hardening**: VoWiFi/IPsec (`ipsec+`, `v4-ipsec+`, UDP `:500/:4500`, ESP skip), 464xlat `clatd` (UID `1029`), tethering `dnsmasq` (UID `1052`), and `tailscale+`/`wg+` exemptions; `< 1 ms` `ICMPv6 No Route` IPv6 block preserving NDP/SLAAC; 2-layer Hotspot offload disable (`tether_offload_disabled` + TC ingress BPF scrub); 64-slot IPv6 RA netlink deduplication + `ENOBUFS` resync; deep-sleep Doze wake `SOCK_DESTROY` stale-socket recovery; same-interface Wi-Fi roaming IPv4 detection; isolated ULA decoy routing table `107`; and OEM Autostart helper.
+
 # Magic V2Ray v7.1.2 Release Notes
 
 Patches for Magic V2Ray v7.1:

@@ -6,10 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A newer push to a dev*, test*, or exp* branch makes the running build of that branch pointless: cancel it.
+# A newer push to a dev*, test*, exp*, or personal branch makes the running build of that branch pointless: cancel it.
 concurrency:
-  group: ${{ (startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test') || startsWith(github.ref, 'refs/heads/exp')) && format('ci-{0}', github.ref) || format('ci-run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test') || startsWith(github.ref, 'refs/heads/exp') }}
+  group: ${{ (startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test') || startsWith(github.ref, 'refs/heads/exp') || github.ref == 'refs/heads/personal') && format('ci-{0}', github.ref) || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test') || startsWith(github.ref, 'refs/heads/exp') || github.ref == 'refs/heads/personal' }}
 
 jobs:
   shell:
@@ -258,7 +258,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
         with:
           gradle-version: '9.4.1'
-          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/alpha' && !startsWith(github.ref, 'refs/heads/dev') && !startsWith(github.ref, 'refs/heads/test') && !startsWith(github.ref, 'refs/heads/exp') }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/alpha' && github.ref != 'refs/heads/personal' && !startsWith(github.ref, 'refs/heads/dev') && !startsWith(github.ref, 'refs/heads/test') && !startsWith(github.ref, 'refs/heads/exp') }}
 
       - name: Apply Xray-core source overlays
         run: |
@@ -487,10 +487,13 @@ jobs:
       runs-on: ubuntu-latest
       needs: [build, windows]
       if: |
-        github.ref == 'refs/heads/main' &&
-        contains(github.event.head_commit.message, '[release]')
+        github.ref == 'refs/heads/personal' ||
+        (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]'))
       permissions:
         contents: write
+      concurrency:
+        group: publish-release-${{ github.ref_name }}
+        cancel-in-progress: false
       steps:
         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
@@ -505,15 +508,20 @@ jobs:
           id: ver
           run: |
             set -e
-            version_line=$(grep -E '^version=' module/module.prop | cut -d= -f2-)
+            version_line=$(grep -E '^version=' module/module.prop | cut -d= -f2- | tr -d '\r')
             # "v2.2-alpha" -> tag "v2.2-alpha"
             tag=$(echo "$version_line" | sed -E 's/^([^ ]+).*/\1/')
             if [ -z "$tag" ]; then
               echo "::error::could not parse tag from module.prop version= line"
               exit 1
             fi
+            if [ "$GITHUB_REF" = "refs/heads/personal" ]; then
+              release_name="Magic V2Ray ${version_line} (Stable Personal)"
+            else
+              release_name="$version_line"
+            fi
             echo "tag=$tag" >> "$GITHUB_OUTPUT"
-            echo "release_name=$version_line" >> "$GITHUB_OUTPUT"
+            echo "release_name=$release_name" >> "$GITHUB_OUTPUT"
 
         # modules.kernelsu.org lists exactly ONE .zip per release: a tiny installer
         # stub (module.prop + action.sh) that downloads the APK built above. Its
@@ -526,12 +534,41 @@ jobs:
         # Same validator the catalog uses, before anything is published (a
         # published immutable release burns its versionCode). Needs module.yaml.
         - name: Precheck stub with KernelSU Modules validator
+          if: github.repository == 'vincentng295/Magic_V2Ray'
           uses: KernelSU-Modules/tools/actions/module-release@424471eacf6c0bd00e8e3708980f6b1882b5bf33
           with:
             zip: ${{ steps.stub.outputs.zip }}
             dry-run: true
             tag: ${{ steps.ver.outputs.tag }}
             asset-pattern: "magic_v2ray-*.zip"
+
+        - name: Generate update.json and SHA256SUMS.txt
+          run: |
+            set -euo pipefail
+            version_line=$(sed -n 's/^version=//p' module/module.prop | head -n 1 | tr -d '\r')
+            code=$(sed -n 's/^versionCode=//p' module/module.prop | head -n 1 | tr -d '[:space:]')
+            tag="${{ steps.ver.outputs.tag }}"
+            file_ver=$(printf '%s' "$version_line" | tr ' /&' '_')
+            base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/magic_v2ray-${file_ver}"
+            cp CHANGELOG.md dist/CHANGELOG.md
+            jq -n --indent 2 \
+              --arg version "$tag" --argjson code "$code" --arg base "$base" \
+              --arg cl "https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/CHANGELOG.md" \
+              '{version: $version, versionCode: $code,
+                zipUrl: "\($base)-universal.apk",
+                arch: (["armeabi-v7a", "arm64-v8a", "x86", "x86_64"]
+                       | map({key: ., value: "\($base)-\(.).apk"}) | from_entries),
+                changelog: $cl}' > dist/update.json
+            ( cd dist && sha256sum *.apk *-stub.zip *-windows-x64-setup.exe > SHA256SUMS.txt )
+
+        - name: Remove existing personal release/tag if rebuilding
+          if: github.ref == 'refs/heads/personal'
+          env:
+            GH_TOKEN: ${{ github.token }}
+          run: |
+            set -e
+            gh release delete "${{ steps.ver.outputs.tag }}" --yes --cleanup-tag 2>/dev/null || true
+            git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" ":refs/tags/${{ steps.ver.outputs.tag }}" 2>/dev/null || true
 
         # Created as a DRAFT with every asset attached, then published below:
         # an immutable release locks its assets the moment it is published, so
@@ -544,16 +581,20 @@ jobs:
             target_commitish: ${{ github.sha }}
             body_path: CHANGELOG.md
             draft: true
+            prerelease: false
             fail_on_unmatched_files: true
             files: |
               dist/*.apk
               dist/*-stub.zip
               dist/*-windows-x64-setup.exe
+              dist/update.json
+              dist/CHANGELOG.md
+              dist/SHA256SUMS.txt
 
         - name: Publish release
           env:
             GH_TOKEN: ${{ github.token }}
-          run: gh release edit "${{ steps.ver.outputs.tag }}" --draft=false
+          run: gh release edit "${{ steps.ver.outputs.tag }}" --draft=false --prerelease=false --latest
 
   release_dev:
       name: Publish Dev Pre-release (arm64-v8a)
