@@ -329,12 +329,30 @@ static int location_assets_open(void)
     return fd;
 }
 
+/* Soft Go runtime memory cap scaled to total device RAM (no FreeOSMemory thrashing):
+ *   <= 3 GiB -> 160MiB, <= 6 GiB -> 224MiB, > 6 GiB -> 320MiB (fallback 256MiB). */
+static void compute_gomemlimit(char *out, size_t n)
+{
+    unsigned mib = 256;
+    char buf[512];
+    if (u_read("/proc/meminfo", buf, sizeof buf) > 0) {
+        const char *p = strstr(buf, "MemTotal:");
+        if (p) {
+            unsigned long long kb = strtoull(p + 9, NULL, 10);
+            if (kb > 0 && kb <= 3ULL * 1024 * 1024) mib = 160;
+            else if (kb > 0 && kb <= 6ULL * 1024 * 1024) mib = 224;
+            else if (kb > 6ULL * 1024 * 1024) mib = 320;
+        }
+    }
+    snprintf(out, n, "GOMEMLIMIT=%uMiB", mib);
+}
+
 /* Everything async-unsafe happens BEFORE fork; the child only dup2()s, drops privileges (system calls
  * only) and execs. If the drop (or the exec) fails, the child tells the parent through a CLOEXEC pipe:
  * a successful exec closes it, so EOF there means "xray is running". */
 static pid_t spawn_xray(int *dns_fd_out)
 {
-    char xray[300], cfg[300], envfd[32], envasset[64], envdns[32];
+    char xray[300], cfg[300], envfd[32], envasset[64], envdns[32], envmem[32];
     *dns_fd_out = -1;
     bin(xray, sizeof xray, "xray");
     {   /* only the xray-core this helper was built with may run */
@@ -362,17 +380,21 @@ static pid_t spawn_xray(int *dns_fd_out)
     snprintf(envfd, sizeof envfd, "XRAY_TUN_FD=%d", tun);
     snprintf(envasset, sizeof envasset, "XRAY_LOCATION_ASSET=/proc/self/fd/%d", assetfd);
     if (dns_sv[1] >= 0) snprintf(envdns, sizeof envdns, "MV_DNS_SYSTEM_FD=%d", dns_sv[1]);
+    compute_gomemlimit(envmem, sizeof envmem);
     int n = 0; while (environ[n]) n++;
-    char **env = malloc((n + 4) * sizeof *env);
+    char **env = malloc((n + 5) * sizeof *env);
     int m = 0;
+    bool has_gomemlimit = false;
     for (int i = 0; i < n; i++) {
         if (!strncmp(environ[i], "XRAY_LOCATION_ASSET=", 20) || !strncmp(environ[i], "XRAY_TUN_FD=", 12) ||
             !strncmp(environ[i], "MV_DNS_SYSTEM_FD=", 17)) continue;
+        if (!strncmp(environ[i], "GOMEMLIMIT=", 11)) has_gomemlimit = true;
         env[m++] = environ[i];
     }
     if (tun >= 0) env[m++] = envfd;
     if (assetfd >= 0) env[m++] = envasset;
     if (dns_sv[1] >= 0) env[m++] = envdns;
+    if (!has_gomemlimit) env[m++] = envmem;
     env[m] = NULL;
     char *argv[] = { xray, "run", "-c", "stdin:", "-format", "json", NULL };
     int out = log_fd();

@@ -15,11 +15,18 @@ const FREEDOM_HAPPY_EYEBALLS = {
 // and connects exactly like `direct` does, without `dialerProxy: "direct"` (which would
 // route each connection through the freedom outbound: an extra in-memory pipe and one
 // more copy of every byte). Returns a fresh object each call.
-function directSockopt() {
-    return {
+function directSockopt(settings) {
+    const so = {
         "domainStrategy": "UseIP",
-        "happyEyeballs": { ...FREEDOM_HAPPY_EYEBALLS }
+        "happyEyeballs": { ...FREEDOM_HAPPY_EYEBALLS },
+        "tcpKeepAliveIdle": 120,
+        "tcpKeepAliveInterval": 30
     };
+    if (settings && settings.tcpFastOpen === true) so.tcpFastOpen = true;
+    if (settings && typeof settings.tcpCongestion === "string" && settings.tcpCongestion.trim()) {
+        so.tcpCongestion = settings.tcpCongestion.trim();
+    }
+    return so;
 }
 
 // Preset DNS "hosts" overrides for well-known DoH/DoT resolver hostnames and
@@ -535,14 +542,18 @@ function isPlainTrojanUri(uri) {
 // (prevTag null), makes it dial the network itself with the `direct` sockopt. A hop that
 // dials through another outbound neither resolves nor races addresses on its own, so it
 // keeps only the dialerProxy (and options such as fragment).
-function _setChainDialer(o, prevTag) {
+function _setChainDialer(o, prevTag, settings) {
     const so = o.streamSettings.sockopt;
     if (prevTag === null) {
         delete so.dialerProxy;
-        Object.assign(so, directSockopt());
+        Object.assign(so, directSockopt(settings));
     } else {
         delete so.domainStrategy;
         delete so.happyEyeballs;
+        delete so.tcpKeepAliveIdle;
+        delete so.tcpKeepAliveInterval;
+        delete so.tcpFastOpen;
+        delete so.tcpCongestion;
         so.dialerProxy = prevTag;
     }
 }
@@ -616,13 +627,13 @@ function convert_chain_hops_to_xray_json(hops, optional_settings, is_nonroot = f
         if (i === 0) {
             // Entry hop dials directly: replace dialerProxy:"direct" with sockopt UseIP + happyEyeballs.
             if (o.protocol !== "wireguard" && o.protocol !== "freedom") {
-                _setChainDialer(o, null);
+                _setChainDialer(o, null, optional_settings);
             } else {
                 o.streamSettings.sockopt.dialerProxy = "direct";
             }
         } else {
             // Tunneled hop dials through hop i-1.
-            _setChainDialer(o, outs[i - 1].tag);
+            _setChainDialer(o, outs[i - 1].tag, optional_settings);
         }
     });
 
@@ -648,7 +659,7 @@ function _chainTaggedOutbounds(rawUri, tag, hopTagFn, inner) {
     const chainOuts = cfg.outbounds.slice(0, n).reverse(); // entry ... exit
     chainOuts.forEach((o, i) => {
         o.tag = (i === n - 1) ? tag : hopTagFn(i);
-        _setChainDialer(o, i === 0 ? null : chainOuts[i - 1].tag);
+        _setChainDialer(o, i === 0 ? null : chainOuts[i - 1].tag, inner);
     });
     return chainOuts.slice().reverse();
 }
@@ -1467,7 +1478,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                 tag: "proxy",
                 protocol: "freedom",
                 streamSettings: {
-                    sockopt: directSockopt()
+                    sockopt: directSockopt(settings)
                 }
             };
         } else if (uri.startsWith('vmess://')) {
@@ -1493,7 +1504,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                     }]
                 },
                 streamSettings: {
-                    sockopt: directSockopt()
+                    sockopt: directSockopt(settings)
                 }
             };
             _populateStreamSettings(outbound.streamSettings, {
@@ -1539,7 +1550,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                     ? { servers: [{ address: host, port, password: user }] }
                     : { vnext: [{ address: host, port, users: [{ id: user, encryption: p.get('encryption') || "none", flow: allowFlow ? rawFlow : undefined }] }] },
                 streamSettings: {
-                    sockopt: directSockopt()
+                    sockopt: directSockopt(settings)
                 }
             };
             _populateStreamSettings(outbound.streamSettings, {
@@ -1626,7 +1637,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                 },
                 streamSettings: {
                     network: "tcp",
-                    sockopt: directSockopt()
+                    sockopt: directSockopt(settings)
                 }
             };
 
@@ -1720,7 +1731,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                     address: p.get('address') ? p.get('address').split(',') : ["10.0.0.2/32"]
                 },
                 streamSettings: {
-                    sockopt: directSockopt()
+                    sockopt: directSockopt(settings)
                 }
             };
             if (p.get('reserved')) {
@@ -1765,7 +1776,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                     security: "tls",
                     tlsSettings: hyTlsSettings,
                     hysteriaSettings: hySettings,
-                    sockopt: directSockopt()
+                    sockopt: directSockopt(settings)
                 }
             };
 
@@ -1854,7 +1865,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                     security: "tls",
                     tlsSettings: mqTls,
                     masqueSettings,
-                    sockopt: directSockopt()
+                    sockopt: directSockopt(settings)
                 }
             };
         }
@@ -1876,7 +1887,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                 },
                 streamSettings: {
                     network: "tcp",
-                    sockopt: directSockopt()
+                    sockopt: directSockopt(settings)
                 }
             };
         }
@@ -1898,7 +1909,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                 streamSettings: {
                     network: "tcp",
                     security: u.protocol === 'https:' ? "tls" : "none",
-                    sockopt: directSockopt()
+                    sockopt: directSockopt(settings)
                 }
             };
             if (u.protocol === 'https:') {
@@ -2201,7 +2212,7 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
                 "protocol": "freedom", 
                 "tag": "direct",
                 "streamSettings": {
-                    "sockopt": directSockopt()
+                    "sockopt": directSockopt(settings)
                 }
             },
             {

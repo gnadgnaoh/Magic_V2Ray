@@ -58,6 +58,8 @@
 #define TP_IN_CHAIN     "XRAY_TP_IN"
 #define TP_V6BLK_CHAIN  "XRAY_TP_V6BLK"
 #define TP_FWD_CHAIN    "XRAY_TP_FWD"
+#define TP_MSS_CHAIN    "XRAY_TP_MSS"
+#define MV_TCPMSS_PMTU  0xffffu
 
 #define TP_TABLE        100
 #define TP_PREF         990
@@ -867,6 +869,17 @@ static void build_tproxy_mangle(ipt_tx *t, bool v6, int port, const tp_policy *p
     while (ipt_delete(t, "OUTPUT", &jout) == 0) {}
     NOP(ipt_insert(t, "PREROUTING", 1, &jpre));
     NOP(ipt_append(t, "OUTPUT", &jout));
+
+    if (p->tether && ipt_probe_target(v6 ? AF_INET6 : AF_INET, "TCPMSS", 0, 0) >= 0) {
+        ensure_clean_chain(t, TP_MSS_CHAIN);
+        NOP(ipt_append(t, TP_MSS_CHAIN, &SPEC(.proto = IPPROTO_TCP, .tcp_flags_mask = 6, .tcp_flags_cmp = 2,
+                                              .target = MVT_TCPMSS, .mss = MV_TCPMSS_PMTU)));
+        ipt_spec jmss = SPEC(.target = MVT_JUMP, .jump_chain = TP_MSS_CHAIN);
+        while (ipt_delete(t, "FORWARD", &jmss) == 0) {}
+        while (ipt_delete(t, "POSTROUTING", &jmss) == 0) {}
+        NOP(ipt_insert(t, "FORWARD", 1, &jmss));
+        NOP(ipt_insert(t, "POSTROUTING", 1, &jmss));
+    }
 }
 
 /* Stealth + anti-spoofing + loop guard in filter/INPUT: reject any non-TPROXY packet
@@ -1221,6 +1234,8 @@ void tproxy_clear(void)
         if (t) {
             drop_hook_chain(t, "PREROUTING", TP_PRE_CHAIN);
             drop_hook_chain(t, "OUTPUT", TP_OUT_CHAIN);
+            drop_hook_chain(t, "FORWARD", TP_MSS_CHAIN);
+            drop_hook_chain(t, "POSTROUTING", TP_MSS_CHAIN);
             NOP(ipt_flush_chain(t, TP_CLS_CHAIN));   NOP(ipt_delete_chain(t, TP_CLS_CHAIN));
             NOP(ipt_flush_chain(t, TP_HS_CHAIN));    NOP(ipt_delete_chain(t, TP_HS_CHAIN));
             NOP(ipt_flush_chain(t, TP_NET_CHAIN));   NOP(ipt_delete_chain(t, TP_NET_CHAIN));

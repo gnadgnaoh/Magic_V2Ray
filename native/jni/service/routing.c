@@ -18,6 +18,9 @@
 
 #define SPEC IPT_SPEC
 #define NOP(x) ((void)(x))
+/* XT_TCPMSS_CLAMP_PMTU in <linux/netfilter/xt_TCPMSS.h> (stable UAPI value 0xffff). */
+#define MV_TCPMSS_PMTU 0xffffu
+#define SYSCTL_ORIG_FILE RUN_DIR "/sysctl.orig"
 
 /* The Magic V2Ray app itself may reach the proxy inbound (TUN_ADDR:TUN_PORT) that every other app is
  * rejected from (its mini browser goes through socks5h://TUN_ADDR:TUN_PORT). The ACCEPT is inserted
@@ -151,6 +154,75 @@ static void load_cfg(cfg_t *c)
 /* ---------------------------------------------------------- small helpers */
 
 static void sysctl_w(const char *path, const char *v) { u_write(path, v); }
+
+/* Saves original kernel TCP tuning once per engine session, applies low-latency TCP sysctls
+ * (and BBR when compiled into the running kernel), and restores originals on stop. */
+static void tcp_tune_apply(void)
+{
+    static const char *const keys[] = {
+        "/proc/sys/net/ipv4/tcp_slow_start_after_idle",
+        "/proc/sys/net/ipv4/tcp_notsent_lowat",
+        "/proc/sys/net/ipv4/tcp_fastopen",
+        "/proc/sys/net/ipv4/tcp_congestion_control",
+    };
+    if (!u_exists(SYSCTL_ORIG_FILE)) {
+        char saved[512] = "";
+        size_t off = 0;
+        for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
+            char cur[64];
+            if (u_read(keys[i], cur, sizeof cur) <= 0) continue;
+            u_trim(cur);
+            if (!cur[0]) continue;
+            int w = snprintf(saved + off, sizeof saved - off, "%s=%s\n", keys[i], cur);
+            if (w > 0 && (size_t)w < sizeof saved - off) off += (size_t)w;
+        }
+        if (off > 0) u_write(SYSCTL_ORIG_FILE, saved);
+    }
+
+    sysctl_w("/proc/sys/net/ipv4/tcp_slow_start_after_idle", "0");
+    sysctl_w("/proc/sys/net/ipv4/tcp_notsent_lowat", "16384");
+    {
+        char tfo[32];
+        if (u_read("/proc/sys/net/ipv4/tcp_fastopen", tfo, sizeof tfo) > 0) {
+            u_trim(tfo);
+            if ((atoi(tfo) & 3) != 3) sysctl_w("/proc/sys/net/ipv4/tcp_fastopen", "3");
+        }
+    }
+    {
+        char avail[256];
+        if (u_read("/proc/sys/net/ipv4/tcp_available_congestion_control", avail, sizeof avail) > 0) {
+            u_trim(avail);
+            if (in_words(avail, "bbr")) sysctl_w("/proc/sys/net/ipv4/tcp_congestion_control", "bbr");
+        }
+    }
+}
+
+static void tcp_tune_restore(void)
+{
+    char saved[512];
+    if (u_read(SYSCTL_ORIG_FILE, saved, sizeof saved) > 0) {
+        char *saveptr = NULL;
+        for (char *line = strtok_r(saved, "\r\n", &saveptr); line; line = strtok_r(NULL, "\r\n", &saveptr)) {
+            char *eq = strchr(line, '=');
+            if (!eq || eq == line || !eq[1]) continue;
+            *eq = 0;
+            if (!strncmp(line, "/proc/sys/net/ipv4/", 19)) sysctl_w(line, eq + 1);
+        }
+    }
+    unlink(SYSCTL_ORIG_FILE);
+}
+
+static void add_tcpmss_pmtu(ipt_tx *t, int fam)
+{
+    if (ipt_probe_target(fam, "TCPMSS", 0, 0) < 0) return;
+    NOP(ipt_new_chain(t, "HOTSPOT_FORWARD"));
+    NOP(ipt_flush_chain(t, "HOTSPOT_FORWARD"));
+    NOP(ipt_append(t, "HOTSPOT_FORWARD", &SPEC(.out_if = TUN_NAME, .proto = IPPROTO_TCP, .tcp_flags_mask = 6, .tcp_flags_cmp = 2, .target = MVT_TCPMSS, .mss = MV_TCPMSS_PMTU)));
+    NOP(ipt_append(t, "HOTSPOT_FORWARD", &SPEC(.in_if = TUN_NAME, .proto = IPPROTO_TCP, .tcp_flags_mask = 6, .tcp_flags_cmp = 2, .target = MVT_TCPMSS, .mss = MV_TCPMSS_PMTU)));
+    ipt_spec j = SPEC(.target = MVT_JUMP, .jump_chain = "HOTSPOT_FORWARD");
+    while (ipt_delete(t, "FORWARD", &j) == 0) {}
+    NOP(ipt_insert(t, "FORWARD", 1, &j));
+}
 
 static void enable_forward(bool ipv6)
 {
@@ -667,6 +739,7 @@ static int apply_tproxy_rules(const cfg_t *c, int tp_port)
 int apply_routing_rules(void)
 {
     cfg_t c; load_cfg(&c);
+    tcp_tune_apply();
     char token[33];
     if (bpf_config_token(token)) return apply_bpf_rules(&c, token);
     int tp_port = 0;
@@ -696,8 +769,8 @@ int apply_routing_rules(void)
         NOP(ipt_insert(t, "PREROUTING", 1, &SPEC(.target = MVT_JUMP, .jump_chain = "HOTSPOT_PREROUTING")));
         g_web_port = webui_port();
         if (g_web_port) web_rules(t, g_web_port, true);        /* remote WebUI stays reachable while the engine runs */
-        /* clamp TCP MSS to avoid fragmentation over the tun */
-        NOP(ipt_insert(t, "FORWARD", 1, &SPEC(.out_if = TUN_NAME, .proto = IPPROTO_TCP, .tcp_flags_mask = 6, .tcp_flags_cmp = 2, .target = MVT_TCPMSS, .mss = 1350)));
+        /* clamp TCP SYN/SYN-ACK MSS dynamically to route PMTU across xraytun0 */
+        add_tcpmss_pmtu(t, AF_INET);
         commit(t, "v4 mangle");
     }
     if ((t = begin(AF_INET, "filter"))) {
@@ -746,9 +819,7 @@ int apply_routing_rules(void)
             g_v6_rules = true;
             g_web_port6 = webui_port();
             if (g_web_port6) web_rules(t, g_web_port6, true);   /* the WebUI also listens on :: */
-            NOP(ipt_new_chain(t, "HOTSPOT_FORWARD"));
-            NOP(ipt_append(t, "HOTSPOT_FORWARD", &SPEC(.out_if = TUN_NAME, .proto = IPPROTO_TCP, .tcp_flags_mask = 6, .tcp_flags_cmp = 2, .target = MVT_TCPMSS, .mss = 1330)));
-            NOP(ipt_insert(t, "FORWARD", 1, &SPEC(.target = MVT_JUMP, .jump_chain = "HOTSPOT_FORWARD")));
+            add_tcpmss_pmtu(t, AF_INET6);
             commit(t, "v6 mangle");
         }
         if ((t = begin(AF_INET6, "filter"))) {
@@ -889,6 +960,7 @@ void clear_routing_rules(void)
     if ((t = ipt_tx_begin(AF_INET, "mangle"))) {
         drop_chain(t, "OUTPUT", "XRAY_MARK");
         drop_chain(t, "PREROUTING", "HOTSPOT_PREROUTING");
+        drop_chain(t, "FORWARD", "HOTSPOT_FORWARD");
         g_web_port = 0;
         NOP(ipt_delete(t, "FORWARD", &SPEC(.out_if = TUN_NAME, .proto = IPPROTO_TCP, .tcp_flags_mask = 6, .tcp_flags_cmp = 2, .target = MVT_TCPMSS, .mss = 1350)));
         commit(t, "v4 mangle clear");
@@ -933,4 +1005,5 @@ void clear_routing_rules(void)
     NOP(nl_route_flush_table(AF_INET, 100)); NOP(nl_route_flush_table(AF_INET6, 100));
     NOP(link_set_up(TUN_NAME, false));
     traffic_remove();                    /* Traffic Monitor counters hang off xraytun0 */
+    tcp_tune_restore();
 }

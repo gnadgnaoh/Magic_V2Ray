@@ -1,5 +1,6 @@
 package com.huskydg.magicv2ray;
 
+import android.app.ActivityManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -576,6 +577,23 @@ public class MagicVpnService extends VpnService {
         }
     }
 
+    /** Soft Go GC cap scaled to total device RAM so Android lmkd does not reap Xray under load. */
+    private String softGoMemLimit() {
+        try {
+            ActivityManager am = getSystemService(ActivityManager.class);
+            if (am != null) {
+                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                long total = mi.totalMem;
+                if (total > 0 && total <= 3L * 1024 * 1024 * 1024) return "160MiB";
+                if (total > 0 && total <= 6L * 1024 * 1024 * 1024) return "224MiB";
+                if (total > 6L * 1024 * 1024 * 1024) return "320MiB";
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return "256MiB";
+    }
+
     private void startXray() throws IOException {
         boolean v6 = NonRootEnv.settings(this).optBoolean("enableIPv6", false);
         File cfg = NonRootEnv.runtimeConfig(this, !v6);
@@ -601,6 +619,9 @@ public class MagicVpnService extends VpnService {
                     NonRootEnv.bin(this, "xhuskydg_helper").getPath(), "vpnrun", sock,
                     NonRootEnv.bin(this, "xray").getPath(), "run", "-c", cfg.getPath());
             pb.environment().put("XRAY_LOCATION_ASSET", NonRootEnv.runtimeAssets(this).getPath());
+            if (!pb.environment().containsKey("GOMEMLIMIT")) {
+                pb.environment().put("GOMEMLIMIT", softGoMemLimit());
+            }
             if (uid != null) pb.environment().put("MV_UID_SOCK", uid.name);
             pb.directory(NonRootEnv.root(this));
             pb.redirectErrorStream(true);
