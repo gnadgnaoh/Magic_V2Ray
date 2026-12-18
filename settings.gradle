@@ -15,8 +15,8 @@ dependencyResolutionManagement {
                 maven { url 'https://jitpack.io' }   // topjohnwu/libsu, MuntashirAkon/libadb-android
             }
             filter {
-                includeGroup 'com.github.topjohnwu.libsu'
-                includeGroup 'com.github.MuntashirAkon'
+                includeGroupByRegex 'com\\.github\\.topjohnwu(\\..*)?'
+                includeGroupByRegex 'com\\.github\\.MuntashirAkon(\\..*)?'
             }
         }
     }
