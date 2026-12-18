@@ -371,6 +371,8 @@ void tether_scrub_offload_tc(unsigned ifindex)
     }
 }
 
+static int detect(char names[][IF_NAMESIZE], unsigned *idxs, int max);
+
 void tether_offload_set(bool disable)
 {
     if (access("/system/bin/settings", X_OK) != 0) return;

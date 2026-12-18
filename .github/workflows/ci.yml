@@ -430,7 +430,7 @@ jobs:
   # Only core/xray-core is needed, so the Android submodules are not fetched.
   windows:
     name: Build Windows installer (.exe)
-    if: ${{ !(startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')) }}
+    if: ${{ !(startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test') || startsWith(github.ref, 'refs/heads/exp')) }}
     runs-on: ubuntu-latest
     needs: [webui]
     steps:
