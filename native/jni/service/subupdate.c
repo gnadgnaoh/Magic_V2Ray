@@ -31,7 +31,7 @@
 #define SUB_LOOP_SLEEP_S 300
 #define SUB_DEFAULT_INT_S 21600
 #define SUB_FIRST_DELAY_S 90               /* let the network come up after boot */
-#define SUB_UA          "MagicV2Ray/7.1.2 (v2rayNG/2.0.18)"
+#define SUB_UA          "MagicV2Ray/7.1.3 (v2rayNG/2.0.18)"
 #define SUB_MAX_BODY    (16u << 20)
 #define SUB_CURL_TIMEOUT 40
 
