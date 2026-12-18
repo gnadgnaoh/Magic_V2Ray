@@ -80,15 +80,18 @@ interface RemoteEngine {
     }
 
     default Result tcping(String hosts, int port, int timeoutMs) {
+        String[] parts = hosts.split(",");
         long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
-        for (String h : hosts.split(",")) {
+        for (int i = 0; i < parts.length; i++) {
             long left = (deadline - System.nanoTime()) / 1_000_000L;
             if (left < 1) break;
+            int rem = parts.length - i;
+            int stepTimeout = (int) Math.max(1, Math.min(left, rem > 1 ? Math.max(500L, left / rem) : left));
             try {
-                java.net.InetAddress a = java.net.InetAddress.getByName(h);   // resolved before the clock starts
+                java.net.InetAddress a = java.net.InetAddress.getByName(parts[i]);   // resolved before the clock starts
                 long t0 = System.nanoTime();
                 try (java.net.Socket s = new java.net.Socket()) {
-                    s.connect(new java.net.InetSocketAddress(a, port), (int) left);
+                    s.connect(new java.net.InetSocketAddress(a, port), stepTimeout);
                 }
                 return new Result(0, String.valueOf(Math.max(1, (System.nanoTime() - t0) / 1_000_000L)), "");
             } catch (java.io.IOException ignored) {
