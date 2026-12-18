@@ -66,7 +66,9 @@ final class RemoteApi {
         m.put("excludelist", new String[]{"excludelist.txt", "rw"});
         m.put("bypassiface", new String[]{"bypassIface.txt", "rw"});
         m.put("autocheck", new String[]{"autocheck_sublist.txt", "rw"});
+        m.put("autocheckmeta", new String[]{"autocheck_meta.tsv", "rw"});
         m.put("pending", new String[]{"pending_sublist.txt", "rw"});
+        m.put("pendinguserinfo", new String[]{"pending_userinfo.txt", "rw"});
         m.put("iphunt", new String[]{"ip_hunt.list", "r"});
         FILES = Collections.unmodifiableMap(m);
     }
@@ -590,8 +592,35 @@ final class RemoteApi {
         }
         RemoteEngine.Result x;
         if (obs) {
-            x = engine.probeObs((int) slot, cfg, (int) num(b.get("waitMs"), 12_000, 1000, 20_000));
-            return Resp.json(200, MiniJson.obj("ok", x.code == 0, "code", (long) x.code, "out", x.out, "err", x.code == 0 ? "" : x.err));
+            int waitMs = (int) num(b.get("waitMs"), 12_000, 1000, 20_000);
+            List<String> tags = null;
+            if (b.get("tags") instanceof List<?>) {
+                tags = new ArrayList<>();
+                for (Object item : (List<?>) b.get("tags")) {
+                    if (item instanceof String && ((String) item).matches("^[A-Za-z0-9_-]{1,32}$")) {
+                        tags.add((String) item);
+                    }
+                }
+            }
+            x = (tags != null && !tags.isEmpty())
+                    ? engine.probeObs((int) slot, cfg, waitMs, tags)
+                    : engine.probeObs((int) slot, cfg, waitMs);
+            boolean hasBatch = tags != null && !tags.isEmpty();
+            boolean ok = x.code == 0 || (hasBatch && x.code == 2 && !x.out.trim().isEmpty());
+            Map<String, Object> resp = MiniJson.obj("ok", ok, "code", (long) x.code, "out", x.out, "err", ok ? "" : x.err);
+            if (hasBatch && ok) {
+                Map<String, Object> results = new LinkedHashMap<>();
+                for (String line : x.out.split("\n")) {
+                    String[] f = line.trim().split("\t");
+                    if (f.length >= 3) {
+                        long delay = -1L;
+                        try { delay = Long.parseLong(f[2]); } catch (NumberFormatException ignored) {}
+                        results.put(f[0], MiniJson.obj("alive", "1".equals(f[1]), "delay", delay));
+                    }
+                }
+                resp.put("results", results);
+            }
+            return Resp.json(200, resp);
         }
         x = engine.probeStart((int) slot, cfg);
         if (x.code != 0) return Resp.json(200, MiniJson.obj("ok", false, "error", x.err.isEmpty() ? "cannot start the probe" : x.err));

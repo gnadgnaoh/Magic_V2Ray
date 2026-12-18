@@ -70,7 +70,7 @@ func observatory(ctx context.Context, addr string) (string, error) {
 			if f != 1 {
 				return
 			}
-			var alive, delay uint64
+			var alive, delay, lastTry uint64
 			tag := ""
 			pbWalk(st, func(f, v uint64, s []byte) {
 				switch f {
@@ -80,9 +80,11 @@ func observatory(ctx context.Context, addr string) (string, error) {
 					delay = v
 				case 4:
 					tag = string(s)
+				case 6:
+					lastTry = v
 				}
 			})
-			out += fmt.Sprintf("%s\t%d\t%d\n", tag, alive, delay)
+			out += fmt.Sprintf("%s\t%d\t%d\t%d\n", tag, alive, delay, lastTry)
 		})
 	})
 	return out, nil
@@ -90,12 +92,55 @@ func observatory(ctx context.Context, addr string) (string, error) {
 
 // waitObservatory polls until the outbound "proxy" has a result or the time is up.
 func waitObservatory(ctx context.Context, addr string, wait time.Duration) (out string) {
+	out, _ = waitObservatoryTags(ctx, addr, wait, nil)
+	return
+}
+
+// waitObservatoryTags polls until all requested tags appear in GetOutboundStatus or the time is up.
+func waitObservatoryTags(ctx context.Context, addr string, wait time.Duration, tags []string) (out string, results map[string]map[string]any) {
+	want := tags
+	if len(want) == 0 {
+		want = []string{"proxy"}
+	}
+	results = map[string]map[string]any{}
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	for ctx.Err() == nil {
 		if o, err := observatory(ctx, addr); err == nil {
 			out = o
-			if strings.HasPrefix(o, "proxy\t") || strings.Contains(o, "\nproxy\t") {
+			results = map[string]map[string]any{}
+			doneTags := map[string]bool{}
+			var cleanLines []string
+			for _, line := range strings.Split(o, "\n") {
+				f := strings.Split(strings.TrimSpace(line), "\t")
+				if len(f) >= 3 && f[0] != "" {
+					var delay, lastTry int64
+					fmt.Sscanf(f[2], "%d", &delay)
+					if len(f) >= 4 {
+						fmt.Sscanf(f[3], "%d", &lastTry)
+					}
+					cleanLines = append(cleanLines, fmt.Sprintf("%s\t%s\t%d", f[0], f[1], delay))
+					if lastTry > 0 || f[1] == "1" || delay > 0 {
+						doneTags[f[0]] = true
+					}
+					results[f[0]] = map[string]any{
+						"alive": f[1] == "1",
+						"delay": delay,
+					}
+				}
+			}
+			out = strings.Join(cleanLines, "\n")
+			if out != "" {
+				out += "\n"
+			}
+			allSeen := true
+			for _, t := range want {
+				if !doneTags[t] {
+					allSeen = false
+					break
+				}
+			}
+			if allSeen {
 				return
 			}
 		}

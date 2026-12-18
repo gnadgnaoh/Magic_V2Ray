@@ -10,7 +10,15 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        maven { url 'https://jitpack.io' }   // topjohnwu/libsu
+        exclusiveContent {
+            forRepository {
+                maven { url 'https://jitpack.io' }   // topjohnwu/libsu, MuntashirAkon/libadb-android
+            }
+            filter {
+                includeGroup 'com.github.topjohnwu.libsu'
+                includeGroup 'com.github.MuntashirAkon'
+            }
+        }
     }
 }
 rootProject.name = "MagicV2Ray"

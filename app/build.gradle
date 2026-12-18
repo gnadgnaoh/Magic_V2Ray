@@ -62,7 +62,9 @@ android {
 
     buildTypes {
         release {
-            minifyEnabled false
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             // Without a release keystore, sign with the debug key so the APK installs.
             signingConfig System.getenv('MV_KEYSTORE') ? signingConfigs.release : signingConfigs.debug
         }
@@ -149,4 +151,30 @@ tasks.matching { it.name == 'preBuild' }.configureEach {
 }
 tasks.matching { (it.name.startsWith('merge') && (it.name.endsWith('Assets') || it.name.endsWith('JavaResource'))) || (it.name.startsWith('process') && it.name.endsWith('JavaRes')) }.configureEach {
     dependsOn 'stageModuleAssets'
+}
+
+android.applicationVariants.configureEach { variant ->
+    if (variant.buildType.name == 'release') {
+        variant.mergeAssetsProvider.configure {
+            doLast {
+                def check = new ProcessBuilder('sh', '-c', 'command -v esbuild >/dev/null 2>&1').start()
+                if (check.waitFor() == 0) {
+                    def webroot = new File(outputDir.get().asFile, 'webroot')
+                    if (webroot.isDirectory()) {
+                        fileTree(dir: webroot, include: '**/*.js').each { File js ->
+                            def p = new ProcessBuilder(
+                                    'esbuild', js.absolutePath,
+                                    '--minify-whitespace', '--minify-syntax',
+                                    '--target=es2020', '--charset=utf8',
+                                    '--allow-overwrite', "--outfile=${js.absolutePath}"
+                            ).redirectErrorStream(true).start()
+                            if (p.waitFor() != 0) {
+                                throw new GradleException("esbuild failed for ${js.name}: ${p.inputStream.text}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

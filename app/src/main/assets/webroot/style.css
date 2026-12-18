@@ -708,6 +708,22 @@ textarea::placeholder { color: var(--md-outline); }
     position: relative;
     transition: background .15s var(--md-motion-standard);
     overflow: visible;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 60px;
+}
+
+.config-item.menu-open {
+    content-visibility: visible;
+    z-index: 30;
+}
+
+.node-search-input, .log-search-input {
+    background: var(--md-surface-2);
+    color: var(--md-on-surface);
+    border: 1px solid var(--md-outline-variant);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 13px;
 }
 
 .config-item:last-child { border-bottom: none; }

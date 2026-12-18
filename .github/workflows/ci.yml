@@ -6,24 +6,24 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A newer push to a dev* branch makes the running build of that branch pointless: cancel it.
+# A newer push to a dev* or test* branch makes the running build of that branch pointless: cancel it.
 concurrency:
-  group: ${{ startsWith(github.ref, 'refs/heads/dev') && format('ci-{0}', github.ref) || format('ci-run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/dev') }}
+  group: ${{ (startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')) && format('ci-{0}', github.ref) || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test') }}
 
 jobs:
   shell:
     name: Shell scripts
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Install shellcheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck dash
 
       # Android runs these under busybox ash / mksh. Parsing them with dash
       # catches bashisms that ash would tolerate on some devices and reject on
-      # others — the class of bug that only shows up on one user's ROM.
+      # others â€” the class of bug that only shows up on one user's ROM.
       - name: POSIX parse check (dash)
         run: |
           cd module
@@ -54,7 +54,7 @@ jobs:
     name: Native (xhuskydg_helper)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       # Host build of the exact sources the NDK build compiles: service/*.c with
       # the C driver, applets with C++, linked together. Catches compile errors
@@ -81,12 +81,19 @@ jobs:
       - name: iptables engine tests
         run: sh native/tests/run_host_tests.sh
 
+      - name: Subscription updater tests
+        run: |
+          gcc -std=gnu11 -D_GNU_SOURCE -DMV_SUBUPDATE_TEST -DMV_DATADIR='"/tmp/mvt/data"' -Wall -Wextra \
+            -Inative/jni/service -o /tmp/test_subupdate native/tests/test_subupdate.c \
+            native/jni/service/subupdate.c native/jni/service/util.c native/jni/service/worker.c -lpthread
+          sh native/tests/test_subupdate.sh /tmp/test_subupdate
+
   webui:
     name: Web UI
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '20'
 
@@ -105,6 +112,9 @@ jobs:
       # produced false "missing key" failures.
       - name: i18n completeness
         run: node .github/scripts/check-i18n.js
+
+      - name: Remote shim route coverage
+        run: node .github/scripts/check-remote-shim.js
 
       # The root exec bridge runs whatever string these files build, so a
       # regression that puts untrusted text back into a command is a root RCE.
@@ -142,8 +152,8 @@ jobs:
     name: Python tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.x'
 
@@ -156,10 +166,10 @@ jobs:
     name: Packaging
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       # customize.sh is the complete file manifest (SKIPUNZIP=1). Anything it
-      # forgets is simply absent at runtime — this is exactly how uninstall.sh
+      # forgets is simply absent at runtime â€” this is exactly how uninstall.sh
       # went missing and left user credentials on disk after removal.
       - name: Every extracted path exists in the repo
         run: |
@@ -193,7 +203,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [shell, native, webui, python-tests, manifest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           submodules: recursive
 
@@ -223,21 +233,21 @@ jobs:
           sed -i "s|^updateJson=.*|updateJson=https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/alpha-build/update.json|" module/module.prop
           grep '^version=' module/module.prop
 
-      - name: Stamp prerelease version (dev only)
-        if: startsWith(github.ref, 'refs/heads/dev')
+      - name: Stamp prerelease version (dev/test only)
+        if: startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')
         run: |
           set -e
           base=$(sed -n 's/^version=//p' module/module.prop | head -n 1 | tr -d '\r' | awk '{print $1}')
           sed -i "s|^version=.*|version=${base}-${GITHUB_REF_NAME}-${GITHUB_SHA::8}|" module/module.prop
           grep '^version=' module/module.prop
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
         with:
           distribution: temurin
           java-version: '17'
 
       # xray is built from core/xray-core; Go version comes from its go.mod.
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
           go-version-file: core/xray-core/go.mod
           cache-dependency-path: core/xray-core/go.sum
@@ -245,21 +255,31 @@ jobs:
       # setup-gradle caches ~/.gradle (dependencies, wrapper, build cache).
       # By default only the default branch writes the cache; main and alpha
       # both write it here, PRs and other branches only read it.
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
         with:
           gradle-version: '9.4.1'
-          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/alpha' && !startsWith(github.ref, 'refs/heads/dev') }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/alpha' && !startsWith(github.ref, 'refs/heads/dev') && !startsWith(github.ref, 'refs/heads/test') }}
+
+      - name: Remote WebUI & Desktop Go tests + esbuild
+        run: |
+          set -e
+          sh app/src/test/run_remote_tests.sh
+          (cd desktop && go vet ./... && go test ./...)
+          npm install -g esbuild
 
       - name: NDK revision
         id: ndk
         run: |
           echo "rev=$(sed -n 's/^Pkg.Revision *= *//p' "$ANDROID_NDK_HOME/source.properties")" >> "$GITHUB_OUTPUT"
-          if [ "${GITHUB_REF#refs/heads/dev}" != "$GITHUB_REF" ]; then echo "abis=arm64" >> "$GITHUB_OUTPUT"; else echo "abis=all" >> "$GITHUB_OUTPUT"; fi
+          case "$GITHUB_REF" in
+            refs/heads/dev*|refs/heads/test*) echo "abis=arm64" >> "$GITHUB_OUTPUT" ;;
+            *) echo "abis=all" >> "$GITHUB_OUTPUT" ;;
+          esac
 
       # Independent per-component caches so editing service/*.c or WebUI never forces
       # a 4-ABI rebuild of Xray-core, BoringSSL+libcurl, bpf2socks, or BusyBox.
       - name: Cache xray binaries
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             module/bin/*/xray
@@ -267,7 +287,7 @@ jobs:
           key: bins-xray-${{ steps.ndk.outputs.abis }}-${{ steps.ndk.outputs.rev }}-${{ hashFiles('core/xray-core/**') }}
 
       - name: Cache curl + BoringSSL archives
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             native/curl/.deps
@@ -275,7 +295,7 @@ jobs:
           key: bins-curl-${{ steps.ndk.outputs.abis }}-${{ steps.ndk.outputs.rev }}-${{ hashFiles('native/curl/**') }}
 
       - name: Cache bpf2socks binaries
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             module/bin/*/bpf2socks
@@ -283,7 +303,7 @@ jobs:
           key: bins-bpf2socks-${{ steps.ndk.outputs.abis }}-${{ steps.ndk.outputs.rev }}-${{ hashFiles('native/bpf2socks/**') }}
 
       - name: Cache helper binaries
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             module/bin/*/xhuskydg_helper
@@ -317,7 +337,7 @@ jobs:
       # Go PGO profile for xray (see .github/scripts/gen-xray-pgo.sh): regenerated only when Xray-core changes.
       - name: Cache Xray PGO profile
         id: pgo-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: .pgo/xray.pgo
           key: xray-pgo-v1-${{ hashFiles('core/xray-core/**', '.github/scripts/gen-xray-pgo.sh') }}
@@ -328,7 +348,7 @@ jobs:
 
       - name: Restore busybox cache
         id: bb-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             module/bin/*/busybox
@@ -337,7 +357,7 @@ jobs:
 
       - name: Run release packager
         env:
-          MV_ABIS: ${{ startsWith(github.ref, 'refs/heads/dev') && 'arm64-v8a' || '' }}
+          MV_ABIS: ${{ (startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')) && 'arm64-v8a' || '' }}
           MV_XRAY_PGO: .pgo/xray.pgo
           MV_KEYSTORE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.MV_KEYSTORE_PASSWORD || '' }}
           MV_KEY_ALIAS: ${{ github.event_name != 'pull_request' && secrets.MV_KEY_ALIAS || '' }}
@@ -349,7 +369,7 @@ jobs:
       # Saved even if a later step (e.g. Gradle) failed.
       - name: Save busybox cache
         if: always() && steps.bb-cache.outputs.cache-hit != 'true' && hashFiles('module/bin/*/busybox.version') != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             module/bin/*/busybox
@@ -361,39 +381,39 @@ jobs:
         run: rm -f MV2R_KEYSTORE.env "$RUNNER_TEMP/release.jks"
 
       - name: Upload arm64-v8a artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: magic_v2ray-arm64-v8a
           path: dist/*-arm64-v8a.apk
           if-no-files-found: error
 
       - name: Upload x86_64 artifact
-        if: ${{ !startsWith(github.ref, 'refs/heads/dev') }}
-        uses: actions/upload-artifact@v4
+        if: ${{ !(startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')) }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: magic_v2ray-x86_64
           path: dist/*-x86_64.apk
           if-no-files-found: error
 
       - name: Upload armeabi-v7a artifact
-        if: ${{ !startsWith(github.ref, 'refs/heads/dev') }}
-        uses: actions/upload-artifact@v4
+        if: ${{ !(startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')) }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: magic_v2ray-armeabi-v7a
           path: dist/*-armeabi-v7a.apk
           if-no-files-found: error
 
       - name: Upload x86 artifact
-        if: ${{ !startsWith(github.ref, 'refs/heads/dev') }}
-        uses: actions/upload-artifact@v4
+        if: ${{ !(startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')) }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: magic_v2ray-x86
           path: dist/*-x86.apk
           if-no-files-found: error
 
       - name: Upload universal artifact
-        if: ${{ !startsWith(github.ref, 'refs/heads/dev') }}
-        uses: actions/upload-artifact@v4
+        if: ${{ !(startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')) }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: magic_v2ray-universal
           path: dist/*-universal.apk
@@ -403,16 +423,16 @@ jobs:
   # Only core/xray-core is needed, so the Android submodules are not fetched.
   windows:
     name: Build Windows installer (.exe)
-    if: ${{ !startsWith(github.ref, 'refs/heads/dev') }}
+    if: ${{ !(startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')) }}
     runs-on: ubuntu-latest
     needs: [webui]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Fetch xray-core submodule only
         run: git submodule update --init --depth 1 core/xray-core
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
           go-version-file: core/xray-core/go.mod
           cache-dependency-path: |
@@ -449,7 +469,7 @@ jobs:
           ls -la dist
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: magic_v2ray-windows
           path: dist/*-windows-x64-setup.exe
@@ -465,10 +485,10 @@ jobs:
       permissions:
         contents: write
       steps:
-        - uses: actions/checkout@v4
+        - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
         - name: Download all APKs
-          uses: actions/download-artifact@v4
+          uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
           with:
             path: dist
             pattern: magic_v2ray-*
@@ -510,7 +530,7 @@ jobs:
         # an immutable release locks its assets the moment it is published, so
         # uploading after publishing does not work.
         - name: Create GitHub Release (draft)
-          uses: softprops/action-gh-release@v2
+          uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
           with:
             tag_name: ${{ steps.ver.outputs.tag }}
             name: ${{ steps.ver.outputs.release_name }}
@@ -532,19 +552,19 @@ jobs:
       name: Publish Dev Pre-release (arm64-v8a)
       runs-on: ubuntu-latest
       needs: [build]
-      if: startsWith(github.ref, 'refs/heads/dev')
+      if: startsWith(github.ref, 'refs/heads/dev') || startsWith(github.ref, 'refs/heads/test')
       permissions:
         contents: write
       concurrency:
         group: dev-prerelease-${{ github.ref_name }}
         cancel-in-progress: false
       steps:
-        - uses: actions/checkout@v4
+        - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
           with:
             fetch-depth: 0
 
         - name: Download arm64-v8a APK
-          uses: actions/download-artifact@v4
+          uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
           with:
             name: magic_v2ray-arm64-v8a
             path: dist
@@ -560,7 +580,7 @@ jobs:
             ( cd dist && sha256sum *-arm64-v8a.apk > "$(ls *-arm64-v8a.apk | head -n1).sha256" )
             commits=$(git log --pretty=format:'- %s (%h)' "origin/alpha..${GITHUB_SHA}" 2>/dev/null || git log -n 5 --pretty=format:'- %s (%h)')
             {
-              printf '## Magic V2Ray `%s` — Pre-release (`arm64-v8a`)\n\n' "$tag"
+              printf '## Magic V2Ray `%s` â€” Pre-release (`arm64-v8a`)\n\n' "$tag"
               printf -- '- **ABI**: `arm64-v8a` only (APK doubles as a flashable Magisk / KernelSU / APatch module `.zip`)\n'
               printf -- '- **Root Engines**: `TUN`, `TPROXY` (native `xt_TPROXY`), `bpf2socks`\n\n'
               if [ -n "$commits" ]; then
@@ -569,7 +589,7 @@ jobs:
             } > "$RUNNER_TEMP/notes.md"
 
         - name: Create GitHub Pre-release (draft)
-          uses: softprops/action-gh-release@v2
+          uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
           with:
             tag_name: ${{ steps.meta.outputs.tag }}
             name: ${{ steps.meta.outputs.title }}
@@ -604,14 +624,14 @@ jobs:
         group: alpha-build
         cancel-in-progress: false
       steps:
-        - uses: actions/checkout@v4
+        - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
           with:
             # Full history (all branches) needed for `git log main...alpha`
             # below - a shallow clone wouldn't contain main's commits.
             fetch-depth: 0
 
         - name: Download all APKs
-          uses: actions/download-artifact@v4
+          uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
           with:
             path: dist
             pattern: magic_v2ray-*
@@ -719,7 +739,7 @@ jobs:
             echo "::notice::UPDATE_JSON_REPO or ACCESS_TOKEN not set, skipping update.json"
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         if: steps.cfg.outputs.enabled == 'true'
 
       - name: Generate and push update.json

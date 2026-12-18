@@ -54,4 +54,31 @@
             _releaseTestSlot(slot);
         }
     };
+    window._runObsProbeBatch = async function (items, slot, configStr, waitMs, tags) {
+        var r = await post('/api/probe/obs', { slot: slot, config: utoa(configStr), waitMs: waitMs, tags: tags });
+        if (!r || !r.ok) return null;
+        if (r.results && typeof r.results === 'object') {
+            var outMap = {};
+            var count = 0;
+            Object.keys(r.results).forEach(function (k) {
+                var v = r.results[k];
+                if (v && v.alive && typeof v.delay === 'number' && v.delay >= 0) outMap[k] = Math.max(v.delay, 1);
+                else outMap[k] = -1;
+                count++;
+            });
+            return count > 0 ? outMap : null;
+        }
+        var out = String(r.out || '');
+        var resMap = {};
+        var found = 0;
+        out.split('\n').forEach(function (line) {
+            var f = line.trim().split('\t');
+            if (f.length >= 3 && f[0].indexOf('proxy-') === 0) {
+                var ms = parseInt(f[2], 10);
+                resMap[f[0]] = (f[1] === '1' && !isNaN(ms) && ms >= 0) ? Math.max(ms, 1) : -1;
+                found++;
+            }
+        });
+        return found > 0 ? resMap : null;
+    };
 })();

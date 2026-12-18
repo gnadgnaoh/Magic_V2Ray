@@ -33,6 +33,8 @@
     <string name="vpn_channel">Состояние прокси</string>
     <string name="notif_title_on">Прокси активен</string>
     <string name="notif_title_paused">Прокси приостановлен</string>
+    <string name="notif_title_crashed">Прокси аварийно остановлен</string>
+    <string name="notif_text_crashed">Повторные сбои Xray; правила маршрутизации очищены.</string>
     <string name="notif_node">Узел: %1$s</string>
     <string name="notif_stop">Отключить прокси</string>
     <string name="vpn_notif_text">Xray работает (VpnService)</string>

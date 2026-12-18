@@ -21,12 +21,15 @@ enum { DEFAULT_MAX_LINES = 1000, MAX_LINES_LIMIT = 100000, MAX_LINE_LEN = 64 * 1
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static char **g_ring;                     /* g_cap slots, g_head = next slot to write */
 static size_t g_cap = DEFAULT_MAX_LINES, g_head, g_cnt;
+static uint64_t g_xlog_epoch = 1, g_xlog_seq = 0;
 static int g_rfd = -1, g_wfd = -1;
 
 static void ring_free_all(void)
 {
     for (size_t i = 0; i < g_cap; i++) { free(g_ring[i]); g_ring[i] = NULL; }
     g_head = g_cnt = 0;
+    g_xlog_epoch++;
+    g_xlog_seq = 0;
 }
 
 /* g_mu held. Takes ownership of `line`. */
@@ -36,6 +39,7 @@ static void ring_push(char *line)
     g_ring[g_head] = line;
     g_head = (g_head + 1) % g_cap;
     if (g_cnt < g_cap) g_cnt++;
+    g_xlog_seq++;
 }
 
 static void push_line(const char *s, size_t n)
@@ -147,3 +151,48 @@ int xlog_dump(const char *path, size_t n)
 
 /* What xray's last run printed, kept for the UI after a stop / before a restart. */
 void xlog_save(const char *path) { (void)xlog_dump(path, 0); }
+
+/* Writes `@@CURSOR <epoch> <seq> <reset>\n` followed by lines newer than (in_epoch, in_seq). */
+int xlog_dump_since(const char *path, uint64_t in_epoch, uint64_t in_seq, size_t max_lines)
+{
+    pthread_mutex_lock(&g_mu);
+    uint64_t epoch = g_xlog_epoch;
+    uint64_t seq = g_xlog_seq;
+    uint64_t oldest_seq = seq > g_cnt ? (seq - g_cnt) : 0;
+    bool reset = (in_epoch != epoch) || (in_seq < oldest_seq) || (in_seq > seq);
+    size_t take = reset ? g_cnt : (size_t)(seq - in_seq);
+    if (max_lines > 0 && take > max_lines) take = max_lines;
+
+    char hdr[96];
+    int hlen = snprintf(hdr, sizeof hdr, "@@CURSOR %llu %llu %d\n",
+                        (unsigned long long)epoch, (unsigned long long)seq, reset ? 1 : 0);
+    size_t total = (size_t)hlen;
+    if (g_ring && take) {
+        for (size_t i = 0; i < take; i++) total += strlen(g_ring[(g_head + g_cap - take + i) % g_cap]) + 1;
+    }
+    char *out = malloc(total);
+    if (!out) { pthread_mutex_unlock(&g_mu); return -ENOMEM; }
+    memcpy(out, hdr, (size_t)hlen);
+    size_t off = (size_t)hlen;
+    if (g_ring && take) {
+        for (size_t i = 0; i < take; i++) {
+            const char *l = g_ring[(g_head + g_cap - take + i) % g_cap];
+            size_t len = strlen(l);
+            memcpy(out + off, l, len); out[off + len] = '\n'; off += len + 1;
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) { int e = errno; free(out); return -e; }
+    int rc = 0;
+    for (size_t woff = 0; woff < total; ) {
+        ssize_t w = write(fd, out + woff, total - woff);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { rc = -errno; break; }
+        woff += (size_t)w;
+    }
+    close(fd);
+    free(out);
+    return rc;
+}

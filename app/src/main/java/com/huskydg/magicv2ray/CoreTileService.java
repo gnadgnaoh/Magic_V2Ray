@@ -1,6 +1,8 @@
 package com.huskydg.magicv2ray;
 
 import android.app.PendingIntent;
+import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 import android.os.Handler;
@@ -21,12 +23,31 @@ public class CoreTileService extends TileService {
 
     private enum State {ON, OFF, UNAVAILABLE}
 
+    private static final long CACHE_TTL_MS = 30_000L;
+    private static volatile State cachedState;
+    private static volatile long cachedAt;
+
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicBoolean busy = new AtomicBoolean();
+
+    static void onEngineStateKnown(Context ctx, boolean running) {
+        cachedState = running ? State.ON : State.OFF;
+        cachedAt = System.currentTimeMillis();
+        if (ctx == null) return;
+        try {
+            Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            TileService.requestListeningState(app, new ComponentName(app, CoreTileService.class));
+        } catch (RuntimeException ignored) {
+        }
+    }
 
     @Override
     public void onStartListening() {
         super.onStartListening();
+        State cs = cachedState;
+        if (cs != null && (System.currentTimeMillis() - cachedAt) < CACHE_TTL_MS && !busy.get()) {
+            show(cs, null);
+        }
         refresh();
     }
 
@@ -39,6 +60,14 @@ public class CoreTileService extends TileService {
             openApp();
             return;
         }
+        if (isLocked()) {
+            unlockAndRun(() -> doClick(getQsTile()));
+        } else {
+            doClick(t);
+        }
+    }
+
+    private void doClick(final Tile t) {
         if (!busy.compareAndSet(false, true)) return;
         final boolean turnOff = t != null && t.getState() == Tile.STATE_ACTIVE;
         show(turnOff ? State.OFF : State.ON, getString(R.string.tile_busy));
@@ -58,6 +87,8 @@ public class CoreTileService extends TileService {
                 // "no config": nothing selected yet, let the user pick a node in the app.
                 boolean needApp = !turnOff && !r.ok();
                 State s = query();
+                cachedState = s;
+                cachedAt = System.currentTimeMillis();
                 notifyRoot(s);
                 ProxyNotifier.syncUi(getApplicationContext());     // an open app re-reads the engine status
                 main.post(() -> {
@@ -81,6 +112,8 @@ public class CoreTileService extends TileService {
         new Thread(() -> {
             RootShell.init(getApplicationContext());
             State s = query();
+            cachedState = s;
+            cachedAt = System.currentTimeMillis();
             notifyRoot(s);
             main.post(() -> {
                 if (!busy.get()) show(s, null);

@@ -102,14 +102,14 @@
 
     // URI payload with the credential hidden: the userinfo part (UUID / password / auth), secret
     // query parameters, and any UUID-shaped string left anywhere else.
-    function maskUri(uri) {
+    function maskUri(uri, hideServers) {
         uri = String(uri == null ? '' : uri).trim();
         if (!uri) return '(empty)';
         try {
             if (/^chain:\/\//i.test(uri)) {
                 var hops = (typeof parseChainHops === 'function') ? parseChainHops(uri) : [];
                 return 'chain://' + hops.map(function (h, i) {
-                    return '\n    hop' + (i + 1) + ' = ' + maskUri(h);
+                    return '\n    hop' + (i + 1) + ' = ' + maskUri(h, hideServers);
                 }).join('');
             }
             if (/^vmess:\/\//i.test(uri)) {
@@ -117,6 +117,7 @@
                 var j = body && JSON.parse(body);
                 if (j && typeof j === 'object') {
                     ['id', 'uuid'].forEach(function (k) { if (j[k]) j[k] = MASK; });
+                    if (hideServers) ['add', 'host', 'sni'].forEach(function (k) { if (j[k]) j[k] = MASK; });
                     return 'vmess:// (decoded JSON) ' + maskText(JSON.stringify(j));
                 }
             }
@@ -125,16 +126,25 @@
                 var dec = tryDecodeBase64(uri.slice(5).split('#')[0]);
                 if (dec && dec.indexOf('@') > 0) {
                     var tail = dec.slice(dec.lastIndexOf('@') + 1);
+                    if (hideServers) tail = tail.replace(/^([^:]+|\[[^\]]+\])(:\d+)?$/, MASK + '$2');
                     var method = dec.split(':')[0];
                     return 'ss:// (decoded) ' + method + ':' + MASK + '@' + tail + (uri.indexOf('#') >= 0 ? ' #' + uri.split('#').slice(1).join('#') : '');
                 }
             }
         } catch (e) { /* fall through to the generic masking */ }
-        return maskText(uri
+        var out = maskText(uri
             .replace(/^([a-z][a-z0-9+.-]*:\/\/)([^@\/?#]*)@/i, '$1' + MASK + '@')
             .replace(/([?&])([^=&#]+)=([^&#]*)/g, function (all, sep, k) {
-                return SECRET_PARAM_RE.test(safeDecode(k)) ? sep + k + '=' + MASK : all;
+                var dk = safeDecode(k);
+                if (SECRET_PARAM_RE.test(dk) || (hideServers && /^(sni|host|peer|server|endpoint|servername)$/i.test(dk))) {
+                    return sep + k + '=' + MASK;
+                }
+                return all;
             }));
+        if (hideServers) {
+            out = out.replace(/^([a-z][a-z0-9+.-]*:\/\/(?:[^@\/?#]*@)?)(\[[^\]]+\]|[^:\/?#]+)(:\d+)?/i, '$1' + MASK + '$3');
+        }
+        return out;
     }
 
     // ------------------------------------------------------------ external session
@@ -296,7 +306,7 @@
 
     // ------------------------------------------------------------ config.txt
 
-    function buildConfigText(sess) {
+    function buildConfigText(sess, hideServers) {
         var L = [];
         L.push('Magic V2Ray - active config');
         L.push('UUIDs, passwords and keys are replaced with ' + MASK + '.');
@@ -336,7 +346,7 @@
         L.push('');
         uris.forEach(function (u, idx) {
             L.push('URI payload' + (uris.length > 1 ? ' #' + (idx + 1) : '') + ':');
-            L.push('  ' + maskUri(u));
+            L.push('  ' + maskUri(u, hideServers));
             var flags = [];
             try { if (isPlainVlessUri(u)) flags.push('VLESS without TLS / encryption (plaintext)'); } catch (e) { /* ignore */ }
             try { if (isPlainTrojanUri(u)) flags.push('Trojan without TLS (plaintext)'); } catch (e) { /* ignore */ }
@@ -371,10 +381,12 @@
                 excludeList = String(raw || '').split(/\r?\n/).map(function (l) { return l.replace(/#.*/, '').trim(); })
                     .filter(function (l) { return /^[A-Za-z0-9_.]+$/.test(l); });
               loadSession(function (sess) {
+                var hideServers = !!($('export-hide-servers') && $('export-hide-servers').checked);
                 var files;
                 try {
-                    files = { 'settings.txt': buildSettingsText(engineStatus, excludeList, sess), 'config.txt': buildConfigText(sess) };
+                    files = { 'settings.txt': buildSettingsText(engineStatus, excludeList, sess), 'config.txt': buildConfigText(sess, hideServers) };
                     if (sess) files['session.txt'] = buildSessionText(sess).join('\n') + '\n';
+                    if (hideServers) files['_hideServers'] = '1';
                 } catch (e) {
                     done();
                     showToast(t('toast_export_logs_fail', { reason: String(e && e.message || e) }), 'error');

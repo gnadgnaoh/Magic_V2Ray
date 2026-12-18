@@ -54,6 +54,8 @@ final class RootShell {
     private static final int MAX_SHELLS = 3;
     /** How long to wait for a root shell to open; covers the root manager's grant prompt. */
     private static final long OPEN_TIMEOUT_S = 90;
+    private static final long DEFAULT_TIMEOUT_MS = 120_000L;
+    private static final int INLINE_SCRIPT_MAX_CHARS = 32_768;
 
     private static final AtomicLong SEQ = new AtomicLong();
     private static Context appContext;
@@ -98,8 +100,13 @@ final class RootShell {
         }
     }
 
-    /** Runs a script as root. timeoutMs <= 0 means no timeout. */
+    /** Runs a script as root. timeoutMs <= 0 uses {@link #DEFAULT_TIMEOUT_MS}. */
     static Result run(String script, long timeoutMs) {
+        final long effectiveTimeout = timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
+        final String s = script == null ? "" : script;
+        if (!nonRoot && s.length() <= INLINE_SCRIPT_MAX_CHARS) {
+            return runRootInline(s, effectiveTimeout);
+        }
         File dir = new File(appContext.getCacheDir(), "sh");
         //noinspection ResultOfMethodCallIgnored
         dir.mkdirs();
@@ -108,16 +115,16 @@ final class RootShell {
         File fo = new File(dir, "s" + n + ".out");
         File fe = new File(dir, "s" + n + ".err");
         try (FileOutputStream os = new FileOutputStream(f)) {
-            os.write(script.getBytes(StandardCharsets.UTF_8));
+            os.write(s.getBytes(StandardCharsets.UTF_8));
             os.write('\n');
         } catch (IOException e) {
             return new Result(1, "", "cannot write script: " + e.getMessage());
         }
         try {
             if (nonRoot) {
-                return execArgv(new String[]{"sh"}, "sh " + sq(f.getAbsolutePath()) + " </dev/null", timeoutMs);
+                return execArgv(new String[]{"sh"}, "sh " + sq(f.getAbsolutePath()) + " </dev/null", effectiveTimeout);
             }
-            return runRoot(f, fo, fe, timeoutMs);
+            return runRoot(f, fo, fe, effectiveTimeout);
         } finally {
             //noinspection ResultOfMethodCallIgnored
             f.delete();
@@ -126,6 +133,50 @@ final class RootShell {
             //noinspection ResultOfMethodCallIgnored
             fe.delete();
         }
+    }
+
+    private static Result runRootInline(String script, long timeoutMs) {
+        final Shell sh;
+        try {
+            sh = acquire();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return new Result(130, "", "interrupted");
+        }
+        if (sh == null) return new Result(1, "", "root access unavailable");
+
+        final java.util.List<String> outList = new java.util.ArrayList<>();
+        final java.util.List<String> errList = new java.util.ArrayList<>();
+        final AtomicReference<Shell.Result> ref = new AtomicReference<>();
+        final CountDownLatch done = new CountDownLatch(1);
+        int code;
+        boolean healthy = true;
+        try {
+            sh.newJob().add("sh -c " + sq(script) + " </dev/null").to(outList, errList).submit(Runnable::run, r -> {
+                ref.set(r);
+                done.countDown();
+            });
+            boolean finished = done.await(timeoutMs, TimeUnit.MILLISECONDS);
+            if (finished && ref.get() != null) {
+                code = ref.get().getCode();
+            } else {
+                healthy = false;
+                code = 124;
+            }
+        } catch (InterruptedException e) {
+            healthy = false;
+            Thread.currentThread().interrupt();
+            code = 130;
+        } catch (RuntimeException e) {
+            healthy = false;
+            return new Result(1, "", "root shell error: " + e);
+        } finally {
+            release(sh, healthy);
+        }
+        if (code < 0) code = 1;
+        String outStr = outList.isEmpty() ? "" : String.join("\n", outList) + "\n";
+        String errStr = errList.isEmpty() ? "" : String.join("\n", errList) + "\n";
+        return new Result(code, outStr, errStr);
     }
 
     private static Result runRoot(File script, File outFile, File errFile, long timeoutMs) {

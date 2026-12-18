@@ -138,6 +138,7 @@ public final class RemoteWebService extends Service {
 
         @Override public Result probeStart(int slot, String configJson) { return probes.start(slot, configJson); }
         @Override public Result probeObs(int slot, String configJson, int waitMs) { return probes.obs(slot, configJson, waitMs); }
+        @Override public Result probeObs(int slot, String configJson, int waitMs, java.util.List<String> tags) { return probes.obs(slot, configJson, waitMs, tags); }
         @Override public void probeStop(String handle) { probes.stop(handle); }
         @Override public boolean probeSocks(String addr) { return probes.hasSocks(addr); }
 

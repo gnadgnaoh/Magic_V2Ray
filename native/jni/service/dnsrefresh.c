@@ -139,7 +139,8 @@ int dns_refresh_run(void)
     root_direct_window(true);
     pthread_mutex_unlock(&g_lock);
 
-    bool ok = run_java(apk, cfg, helper, res, sizeof res);
+    bool ok = sysdns_refresh_via_pipe(cfg, helper, res, sizeof res);
+    if (!ok) ok = run_java(apk, cfg, helper, res, sizeof res);
 
     pthread_mutex_lock(&g_lock);
     int rc = 0;

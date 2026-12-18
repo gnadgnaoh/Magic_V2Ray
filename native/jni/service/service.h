@@ -110,6 +110,7 @@ bool run_app_main(const char *apk, const char *cls, const char *arg1, const char
 /* sysdns.c - dynamic localdns bridge (MV_DNS_SYSTEM_FD <-> SystemDnsMain app_process) */
 void sysdns_attach(int xray_fd);
 void sysdns_detach(bool stop_app);
+bool sysdns_refresh_via_pipe(const char *cfg_path, const char *helper_path, char *res, size_t cap);
 
 /* latency.c */
 void latency_monitor_start(void);
@@ -132,12 +133,15 @@ int  start_xray(void);
 int  stop_xray(void);
 void notify_app_state(void);                /* "xray started / stopped": wakes the app, see xray.c */
 int  restart_xray(void);
+int  crash_recover_run(void);
+bool xray_crash_gave_up(void);
 
 /* xraylog.c - xray's output: anonymous pipe + reader thread + ring buffer in RAM (replaces the logservice daemon) */
 int  xlog_init(void);                       /* creates the pipe, starts the thread; returns the write end */
 void xlog_flush(void);
 int  xlog_set_max(size_t n);                /* lines kept (default 1000) */
 int  xlog_dump(const char *path, size_t n); /* newest n lines (0 = all) into path; 0 or -errno */
+int  xlog_dump_since(const char *path, uint64_t in_epoch, uint64_t in_seq, size_t max_lines);
 void xlog_save(const char *path);           /* xlog_dump(path, 0), errors ignored */
 
 /* subupdate.c - subscription auto-update worker (hourly; writes pending_sublist.txt for the WebUI) */

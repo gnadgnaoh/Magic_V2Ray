@@ -1,26 +1,47 @@
 package main
 
 import (
-	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 )
 
-func TestPatchConfig(t *testing.T) {
-	in := `{"inbounds":[{"tag":"tun-in","protocol":"tun","settings":{"mtu":1350}}],
-	"routing":{"rules":[{"port":"53","outboundTag":"dns-out"},{"outboundTag":"proxy"}]}}`
-	out, err := patchConfig([]byte(in), []string{"game.exe"})
-	if err != nil {
+func TestEngineStartImmediateExitNoDeadlock(t *testing.T) {
+	origDataDir := dataDir
+	origXrayBin := xrayBin
+	defer func() {
+		dataDir = origDataDir
+		xrayBin = origXrayBin
+	}()
+
+	tmp := t.TempDir()
+	dataDir = tmp
+	if err := os.WriteFile(filepath.Join(tmp, "config.v3.json"), []byte(`{"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	var c struct {
-		Inbounds []struct{ Settings map[string]any }
-		Routing  struct{ Rules []map[string]any }
+	if runtime.GOOS == "windows" {
+		xrayBin = "cmd.exe"
+	} else {
+		xrayBin = "/bin/false"
 	}
-	json.Unmarshal(out, &c)
-	if c.Inbounds[0].Settings["autoOutboundsInterface"] != "auto" || c.Inbounds[0].Settings["mtu"] != float64(1350) {
-		t.Fatal(c.Inbounds[0].Settings)
-	}
-	if len(c.Routing.Rules) != 3 || c.Routing.Rules[1]["outboundTag"] != "direct" {
-		t.Fatal(c.Routing.Rules)
+
+	eng := &engine{state: "stopped"}
+	done := make(chan error, 1)
+	go func() {
+		done <- eng.start()
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected immediate-exit error, got nil")
+		}
+		if st := eng.status(); st != "crashed" {
+			t.Fatalf("expected status 'crashed', got %q", st)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("engine.start() deadlocked on immediate exit")
 	}
 }

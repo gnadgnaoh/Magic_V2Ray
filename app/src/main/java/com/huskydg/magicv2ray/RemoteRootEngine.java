@@ -87,6 +87,11 @@ final class RemoteRootEngine implements RemoteEngine {
     }
 
     @Override
+    public Result probeObs(int slot, String configJson, int waitMs, List<String> tags) {
+        return probes.obs(slot, configJson, waitMs, tags);
+    }
+
+    @Override
     public void probeStop(String handle) {
         probes.stop(handle);
     }

@@ -73,7 +73,7 @@ const OVERRIDE_DIR = MV_NONROOT ? (typeof ksu.overrideDir === 'function' ? ksu.o
 // Default User-Agent sent when fetching subscription links, so hosts that
 // gate content on the client (e.g. v2rayNG-only subs) still respond.
 // Per-subscription override lives in profiles[category].useragent.
-const DEFAULT_SUB_USERAGENT = "v2rayNG/2.2.3";
+const DEFAULT_SUB_USERAGENT = "MagicV2Ray/7.1.2 (v2rayNG/2.0.18)";
 // Xray's local SOCKS inbound (latency / IP tests, subscription fetch through the proxy).
 // Root mode: fixed 127.17.1.3:808 (iptables keeps app UIDs away from it). Non-root mode: nothing stops an app
 // from probing loopback, so the APK picks a random free endpoint on the first start (xhuskydg_helper

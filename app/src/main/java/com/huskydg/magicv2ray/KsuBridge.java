@@ -45,11 +45,20 @@ final class KsuBridge {
     private static final Pattern CB_RE = Pattern.compile("^[A-Za-z0-9_]{1,64}$");
     private static final Pattern ENV_KEY_RE = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*$");
     private static final Pattern IFACE_RE = Pattern.compile("^[A-Za-z0-9_.:-]{1,15}$");
-    private static final ExecutorService POOL = Executors.newCachedThreadPool(r -> {
-        Thread t = new Thread(r, "ksu-exec");
-        t.setDaemon(true);
-        return t;
-    });
+    private static final ExecutorService POOL;
+    static {
+        java.util.concurrent.ThreadPoolExecutor tp = new java.util.concurrent.ThreadPoolExecutor(
+                2, 8, 30L, java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(64),
+                r -> {
+                    Thread t = new Thread(r, "ksu-exec");
+                    t.setDaemon(true);
+                    return t;
+                },
+                new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy());
+        tp.allowCoreThreadTimeOut(true);
+        POOL = tp;
+    }
 
     /** Posts to the main thread. Unlike View.post it also runs for a WebView that is not attached to a window (see ExternalHeadless). */
     private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());

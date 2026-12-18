@@ -514,21 +514,25 @@ static void monitor_main(int stop_fd)
     pthread_mutex_unlock(&g_lock);
 
     unsigned idle_ticks = 0;
+    unsigned idle_streak = 0;
     for (;;) {
         struct pollfd p[2] = { { nl, POLLIN, 0 }, { stop_fd, POLLIN, 0 } };
-        /* no network yet / rule not applied: re-check every 2 s; otherwise every 10 s as a safety net for missed events */
-        int pr = poll(p, 2, (cur_act[0] && !g_retry_fast) ? 10000 : 2000);
+        /* adaptive idle timeout: 2s after event/retry, then 10s x2, then 60s when stable */
+        int timeout_ms = (!cur_act[0] || g_retry_fast || idle_streak == 0) ? 2000 : (idle_streak <= 2 ? 10000 : 60000);
+        int pr = poll(p, 2, timeout_ms);
         if (pr < 0 && errno != EINTR) break;
         if (p[1].revents) break;
         if (pr == 0) {
+            idle_streak++;
             real_iface_poll(false);
             pthread_mutex_lock(&g_lock);
             on_event(cur_act, cur_up, sizeof cur_act);
             pthread_mutex_unlock(&g_lock);
-            if (++idle_ticks % 6 == 0) net_hooks();     /* ~1 min safety net for a missed netlink message */
+            if (++idle_ticks % 6 == 0 || timeout_ms >= 60000) net_hooks();     /* safety net for missed netlink msg */
             continue;
         }
         if (!(p[0].revents & POLLIN)) continue;
+        idle_streak = 0;
         int what = drain(nl);
         /* Debounce: a handover emits dozens of messages; act once it goes quiet. */
         for (int absorbed = 0; absorbed < 200; absorbed++) {

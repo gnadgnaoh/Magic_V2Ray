@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="object-src 'none'; base-uri 'self'">
     <title>Magic V2Ray Control Board</title>
     <link rel="icon" type="image/svg+xml" href="favicon.svg">
     <link rel="icon" type="image/png" sizes="192x192" href="favicon.png">
@@ -145,11 +146,18 @@
                 <textarea id="import-input" data-i18n-placeholder="import_placeholder" placeholder="Paste Sub Link (https://...) or Manual String (vless://, vmess://, trojan://) here..."></textarea>
                 <div class="import-btn-row">
                     <button class="btn btn-primary btn-import-main" onclick="processImport()" data-i18n="btn_import">Process Connection Link</button>
+                    <button type="button" class="btn btn-secondary" id="btn-import-qr" onclick="triggerQrImport()" data-i18n="btn_import_qr">Scan QR Image</button>
                 </div>
                 <input type="file" id="import-file-input" accept=".txt,.conf,.json" style="display:none;" onchange="handleFileImport(event)">
+                <input type="file" id="qr-file-input" accept="image/*" style="display:none;" onchange="handleQrFileImport(event)">
             </section>
 
             <section class="profiles-section" id="profiles-section">
+                <div class="node-search-bar" id="node-search-bar" style="display:flex; gap:8px; align-items:center; margin-bottom:10px; flex-wrap:wrap;">
+                    <input type="search" id="node-search-input" class="node-search-input" style="flex:1; min-width:150px;" data-i18n-placeholder="ph_search_nodes" placeholder="Search nodes (name, host, protocol)..." oninput="onNodeSearchInput(this.value)">
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-test-all-groups" onclick="testAllCategories()" data-i18n="btn_test_all">Test All</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-view-last-testlog" onclick="openLastTestLog()" style="display:none;" data-i18n="btn_view_testlog">Test Log</button>
+                </div>
                 <div id="profiles-container"></div>
             </section>
         </div>
@@ -686,11 +694,12 @@
                     </div>
                 </div>
 
-                <div class="log-autorefresh-bar">
+                <div class="log-autorefresh-bar" style="flex-wrap:wrap; gap:8px;">
                     <label class="log-autorefresh-label">
                         <input type="checkbox" id="log-autorefresh-toggle" onchange="toggleLogAutoRefresh()">
                         <span data-i18n="log_autorefresh">Auto-refresh</span>
                     </label>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-log-pause" onclick="toggleLogPause()" data-i18n="btn_log_pause">Pause</button>
                     <select id="log-autorefresh-interval" onchange="updateLogRefreshInterval()" class="log-interval-select">
                         <option value="2000">2s</option>
                         <option value="5000" selected>5s</option>
@@ -704,6 +713,7 @@
                         <option value="500">500</option>
                         <option value="1000">1000</option>
                     </select>
+                    <input type="search" id="log-search-input" class="log-search-input" style="flex:1; min-width:140px;" data-i18n-placeholder="ph_log_search" placeholder="Filter logs..." oninput="onLogSearchInput(this.value)">
                 </div>
             </section>
         </div>
@@ -848,6 +858,10 @@
                     <div class="setting-item-row">
                         <label for="btn-export-logs"><span data-i18n="lbl_export_logs">Export app logs</span><small data-i18n="desc_export_logs">Saves a zip with app and Xray logs, settings, config (UUIDs hidden) and device info to Download/MagicV2Ray. Attach it when reporting a bug.</small></label>
                         <button type="button" class="btn btn-secondary" id="btn-export-logs" data-i18n="btn_export_logs">Export</button>
+                    </div>
+                    <div class="setting-item-row toggle-row">
+                        <label for="export-hide-servers"><span data-i18n="lbl_export_hide_servers">Hide server addresses</span></label>
+                        <input type="checkbox" id="export-hide-servers">
                     </div>
                 </div>
             </section>
@@ -1393,7 +1407,7 @@ extras  uri, name, exclude</pre>
                         <input type="text" id="edit-hy2-pcs" placeholder="base64 or hex sha256">
                     </div>
                     <div class="edit-item-field">
-                        <label><input type="checkbox" id="edit-hy2-allowinsecure"> <span data-i18n="lbl_hy2_allowinsecure">Allow insecure (skip certificate check)</span></label>
+                        <label class="label-strike"><input type="checkbox" id="edit-hy2-allowinsecure" disabled> <span data-i18n="lbl_hy2_allowinsecure">Allow insecure (skip certificate check)</span></label>
                     </div>
                 </div>
 
@@ -1493,7 +1507,6 @@ extras  uri, name, exclude</pre>
                         <option value="ws">ws</option>
                         <option value="httpupgrade">httpupgrade</option>
                         <option value="xhttp">xhttp</option>
-                        <option value="h2">h2</option>
                         <option value="grpc">grpc</option>
                         <option value="xdrive">xdrive</option>
                     </select>
@@ -2012,7 +2025,11 @@ extras  uri, name, exclude</pre>
                 </div>
                 <div class="edit-item-field">
                     <label data-i18n="lbl_sub_useragent">User-Agent</label>
-                    <input type="text" id="edit-sub-useragent" placeholder="v2rayNG/2.2.3">
+                    <input type="text" id="edit-sub-useragent" placeholder="MagicV2Ray/7.1.2 (v2rayNG/2.0.18)">
+                </div>
+                <div class="edit-item-field">
+                    <label data-i18n="lbl_sub_interval">Auto-update interval (hours)</label>
+                    <input type="number" id="edit-sub-interval" min="1" max="168" value="1">
                 </div>
             </div>
         </div>
@@ -2146,12 +2163,26 @@ extras  uri, name, exclude</pre>
                 </div>
                 <div class="edit-item-field">
                     <label data-i18n="lbl_pg_type">Policy group type</label>
-                    <select id="pg-type">
+                    <select id="pg-type" onchange="updatePolicyGroupTypeVisibility()">
                         <option value="random" data-i18n="pg_type_random">Random (random)</option>
                         <option value="roundRobin" data-i18n="pg_type_roundRobin">Round robin (roundRobin)</option>
                         <option value="leastPing" data-i18n="pg_type_leastPing">Lowest ping (leastPing)</option>
                         <option value="leastLoad" data-i18n="pg_type_leastLoad">Most stable (leastLoad)</option>
                     </select>
+                </div>
+                <div id="pg-leastload-fields" style="display:none; flex-direction:column; gap:10px;">
+                    <div class="edit-item-field">
+                        <label data-i18n="lbl_pg_expected">Expected nodes (expected)</label>
+                        <input type="number" id="pg-expected" min="1" max="64" placeholder="1">
+                    </div>
+                    <div class="edit-item-field">
+                        <label data-i18n="lbl_pg_maxrtt">Max RTT (maxRTT)</label>
+                        <input type="text" id="pg-maxrtt" placeholder="800ms">
+                    </div>
+                    <div class="edit-item-field">
+                        <label data-i18n="lbl_pg_tolerance">Failure tolerance (0-1)</label>
+                        <input type="number" id="pg-tolerance" min="0" max="1" step="0.05" placeholder="0.1">
+                    </div>
                 </div>
                 <div class="edit-item-field">
                     <label data-i18n="lbl_pg_category">From category</label>
@@ -2194,6 +2225,25 @@ extras  uri, name, exclude</pre>
                 </div>
                 <div id="sio-actions-apply" class="sio-actions" hidden>
                     <button type="button" class="btn btn-primary" id="sio-apply" onclick="sioApply()" data-i18n="sio_btn_apply">Apply selected</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- QR Code Modal -->
+    <div id="qr-modal" class="modal-overlay" style="display: none;">
+        <div class="modal-window" style="max-width: 360px;">
+            <header class="modal-header">
+                <button type="button" class="modal-icon-btn" onclick="closeQrModal()">←</button>
+                <h2 id="qr-modal-title" data-i18n="modal_qr_title">Node QR Code</h2>
+                <span style="width:46px"></span>
+            </header>
+            <div class="modal-body" style="padding: 16px; display: flex; flex-direction: column; align-items: center; gap: 12px;">
+                <div id="qr-node-name" style="font-weight: 600; text-align: center; word-break: break-word;"></div>
+                <div id="qr-svg-host" style="background: #fff; padding: 12px; border-radius: 12px; max-width: 100%;"></div>
+                <div style="display: flex; gap: 8px; width: 100%;">
+                    <button type="button" class="btn btn-secondary" style="flex:1;" onclick="copyQrUri()" data-i18n="menu_copy_payload">Copy payload URL</button>
+                    <button type="button" class="btn btn-primary" style="flex:1;" onclick="saveQrPng()" data-i18n="btn_save_qr">Save PNG</button>
                 </div>
             </div>
         </div>

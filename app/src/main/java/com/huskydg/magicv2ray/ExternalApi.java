@@ -331,20 +331,29 @@ final class ExternalApi {
 
     // =============================================================== root mode
 
-    /** Root mode: reads the real status (one word from `proxy_control status`). Null when the service cannot be asked. */
-    static Boolean queryRoot(Context c) {
+    /** Root mode: 1 = running, 0 = stopped, 2 = crashed, -1 = unavailable. */
+    static int queryRootStatus(Context c) {
         Context app = c.getApplicationContext();
-        if (RunMode.isNonRoot(app)) return null;
+        if (RunMode.isNonRoot(app)) return -1;
         try {
             RootShell.init(app);
             RootShell.Result r = RootShell.run(
                     "[ -p " + ModuleInstaller.STUB_DIR + "/run/control.pipe ] || { echo none; exit 0; }\n"
                             + RootShell.sq(ModuleInstaller.HELPER) + " proxy_control status 2>/dev/null; exit 0", 8_000);
             String o = r.out.trim();
-            if (o.endsWith("running")) return Boolean.TRUE;
-            if (o.endsWith("stopped") || o.endsWith("crashed")) return Boolean.FALSE;
+            if (o.endsWith("running")) return 1;
+            if (o.endsWith("crashed")) return 2;
+            if (o.endsWith("stopped")) return 0;
         } catch (RuntimeException ignored) {
         }
+        return -1;
+    }
+
+    /** Root mode: reads the real status (one word from `proxy_control status`). Null when the service cannot be asked. */
+    static Boolean queryRoot(Context c) {
+        int st = queryRootStatus(c);
+        if (st == 1) return Boolean.TRUE;
+        if (st == 0 || st == 2) return Boolean.FALSE;
         return null;
     }
 
@@ -358,8 +367,18 @@ final class ExternalApi {
         synchronized (LOCK) {
             if (pendingRefresh != null && !pendingRefresh.isDone()) return;
             pendingRefresh = EXEC.schedule(() -> {
-                Boolean r = queryRoot(app);
-                if (r != null) observe(app, r, r ? null : REASON_STOPPED);
+                int st = queryRootStatus(app);
+                if (st == 1) {
+                    observe(app, true, null);
+                    CoreTileService.onEngineStateKnown(app, true);
+                } else if (st == 2) {
+                    observe(app, false, REASON_CRASHED);
+                    ProxyNotifier.showCrashed(app);
+                    CoreTileService.onEngineStateKnown(app, false);
+                } else if (st == 0) {
+                    observe(app, false, REASON_STOPPED);
+                    CoreTileService.onEngineStateKnown(app, false);
+                }
             }, ROOT_REFRESH_DELAY_MS, TimeUnit.MILLISECONDS);
         }
     }

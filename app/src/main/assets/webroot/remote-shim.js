@@ -70,7 +70,8 @@
         'profiles.base64': 'profiles', 'active_config.txt': 'active', 'settings.base64': 'settings',
         'config.v3.json': 'config', 'hosts': 'hosts', 'excludelist.txt': 'excludelist',
         'bypassIface.txt': 'bypassiface', 'autocheck_sublist.txt': 'autocheck',
-        'pending_sublist.txt': 'pending', 'ip_hunt.list': 'iphunt'
+        'autocheck_meta.tsv': 'autocheckmeta', 'pending_sublist.txt': 'pending',
+        'pending_userinfo.txt': 'pendinguserinfo', 'ip_hunt.list': 'iphunt'
     };
     var VERBS = /^(start|stop|restart|reload|reapply|status|start_monitor_latency|stop_monitor_latency|latency_heartbeat|reset_mobile_network)$/;
     var TRAFFIC = /^traffic_(poll|readonly|start|stop|reset|block|unblock|limit|limit_all|reset_mac)$/;
@@ -102,6 +103,10 @@
         [new RegExp("^(" + WORD + ")\\s+proxy_control\\s+log_read\\s+([0-9]{1,4})$"), function (m, cb) {
             if (unq(m[1]) !== MOD + '/bin/xhuskydg_helper') return finish(cb, NOPE, '', 'not allowed');
             readLog(m[2], cb);
+        }],
+        [new RegExp("^(" + WORD + ")\\s+proxy_control\\s+log_read_since\\s+([0-9]+:[0-9]+)\\s+([0-9]{1,4})$"), function (m, cb) {
+            if (unq(m[1]) !== MOD + '/bin/xhuskydg_helper') return finish(cb, NOPE, '', 'not allowed');
+            readLog(m[3], cb);
         }],
         [new RegExp("^(" + WORD + ")\\s+proxy_control\\s+log_flush$"), function (m, cb) {
             if (unq(m[1]) !== MOD + '/bin/xhuskydg_helper') return finish(cb, NOPE, '', 'not allowed');
@@ -165,21 +170,35 @@
                     finish(cb, 0, r.exists && r.content !== '' ? r.content : fb + '\n', '');
                 });
             }],
-        // rm -f <file>
-        [new RegExp("^rm\\s+-f\\s+(" + WORD + ")\\s*$"),
+        // rm -f <file> [<file2>]
+        [new RegExp("^rm\\s+-f\\s+(" + WORD + ")(?:\\s+(" + WORD + "))?\\s*$"),
             function (m, cb) {
-                var p = unq(m[1]), key = fileKey(p);
-                if (key === 'pending' || /\.processing$/.test(p)) return finish(cb, 0, '', '');
-                if (!key) return finish(cb, NOPE, '', 'not allowed');
-                xhr('DELETE', '/api/files/' + key, null, true, function (r) { finish(cb, r.ok ? 0 : 1, '', r.error); });
+                var targets = [unq(m[1])];
+                if (m[2]) targets.push(unq(m[2]));
+                var keys = [];
+                for (var i = 0; i < targets.length; i++) {
+                    var p = targets[i], key = fileKey(p);
+                    if (key === 'pending' || key === 'pendinguserinfo' || /\.processing$/.test(p)) continue;
+                    if (!key) return finish(cb, NOPE, '', 'not allowed');
+                    keys.push(key);
+                }
+                if (keys.length === 0) return finish(cb, 0, '', '');
+                var rem = keys.length, anyErr = '';
+                keys.forEach(function (k) {
+                    xhr('DELETE', '/api/files/' + k, null, true, function (r) {
+                        if (!r.ok && !anyErr) anyErr = r.error || 'delete failed';
+                        if (--rem === 0) finish(cb, anyErr ? 1 : 0, '', anyErr);
+                    });
+                });
             }],
-        // the pending subscription list: [ -f f ] && mv -f f f.processing && cat f.processing
+        // the pending subscription list / userinfo: [ -f f ] && mv -f f f.processing && cat f.processing
         [new RegExp("^\\[ -f (" + WORD + ") \\] && mv -f " + WORD + " " + WORD + " && cat " + WORD + "$"),
             function (m, cb) {
-                if (fileKey(unq(m[1])) !== 'pending') return finish(cb, NOPE, '', 'not allowed');
-                xhr('GET', '/api/files/pending', null, true, function (r) {
+                var key = fileKey(unq(m[1]));
+                if (key !== 'pending' && key !== 'pendinguserinfo') return finish(cb, NOPE, '', 'not allowed');
+                xhr('GET', '/api/files/' + key, null, true, function (r) {
                     if (!r.ok || !r.exists || !r.content) return finish(cb, 1, '', '');
-                    xhr('DELETE', '/api/files/pending', null, true, function () { finish(cb, 0, r.content, ''); });
+                    xhr('DELETE', '/api/files/' + key, null, true, function () { finish(cb, 0, r.content, ''); });
                 });
             }],
         [new RegExp("^rm\\s+-rf\\s+" + WORD + "\\s+" + WORD + "\\s*$"), function (m, cb) { finish(cb, 0, '', ''); }],
@@ -310,8 +329,13 @@
         inp.click();
     }
 
-    // Installed apps for the pickers (Exclude apps, routing rules by app): one synchronous request, kept for the page's life.
+    // Installed apps for the pickers (Exclude apps, routing rules by app): prefetched asynchronously at boot.
     var appsCache = null;
+    if (info.platform !== 'pc') {
+        xhr('GET', '/api/apps', null, true, function (r) {
+            if (r && r.ok && Array.isArray(r.apps)) appsCache = r.apps;
+        });
+    }
     function apps() {
         if (appsCache) return appsCache;
         var r = xhr('GET', '/api/apps', null, false);
@@ -361,11 +385,21 @@
         overrideDir: function () { return DATA.replace(/\/[^\/]*$/, '') + '/override'; },
         socksLoopback: function () { return info.socks; },
         sdk: function () { return 0; },
-        // PC: the Traffic tab reads the TUN's own counters.
-        trafficStats: info.platform !== 'pc' ? undefined : function () {
-            var r = xhr('GET', '/api/traffic/host', null, false);
-            return JSON.stringify(r && r.ok ? r : null);
-        },
+        // PC: the Traffic tab reads the TUN's own counters asynchronously with cached snapshot.
+        trafficStats: info.platform !== 'pc' ? undefined : (function () {
+            var _hostTrafficCache = null;
+            var _hostTrafficBusy = false;
+            return function () {
+                if (!_hostTrafficBusy) {
+                    _hostTrafficBusy = true;
+                    xhr('GET', '/api/traffic/host', null, true, function (r) {
+                        _hostTrafficBusy = false;
+                        if (r && r.ok) _hostTrafficCache = r;
+                    });
+                }
+                return JSON.stringify(_hostTrafficCache);
+            };
+        })(),
         listPackages: listPackages,
         getPackagesInfo: getPackagesInfo,
         getAppSettings: function () { try { return store ? (store.getItem('mv_app_settings') || '') : ''; } catch (e) { return ''; } },

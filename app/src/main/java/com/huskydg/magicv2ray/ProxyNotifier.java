@@ -177,6 +177,30 @@ final class ProxyNotifier {
         }
     }
 
+    /** Root mode: core crashed repeatedly and routing rules were cleared; notify user cleanly. */
+    static void showCrashed(Context c) {
+        NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        rootShown = false;
+        syncTraffic(c);
+        try {
+            ensureChannel(c);
+            PendingIntent open = PendingIntent.getActivity(c, 0,
+                    new Intent(c, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            Notification.Builder nb = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(c, CHANNEL)
+                    : new Notification.Builder(c);
+            nm.notify(NOTIF_ID, nb.setContentTitle(c.getString(R.string.notif_title_crashed))
+                    .setContentText(c.getString(R.string.notif_text_crashed))
+                    .setSmallIcon(R.drawable.ic_tile)
+                    .setContentIntent(open)
+                    .setAutoCancel(true)
+                    .setOngoing(false)
+                    .build());
+        } catch (RuntimeException ignored) {
+        }
+    }
+
     /**
      * Tells a live WebUI that the engine was started or stopped behind its back (Quick Settings tile, notification
      * button) so it re-reads the status. The second ping covers the non-root teardown, which can still be finishing

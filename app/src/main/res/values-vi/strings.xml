@@ -33,6 +33,8 @@
     <string name="vpn_channel">Trạng thái proxy</string>
     <string name="notif_title_on">Proxy đang hoạt động</string>
     <string name="notif_title_paused">Proxy tạm nghỉ</string>
+    <string name="notif_title_crashed">Proxy đã dừng đột ngột</string>
+    <string name="notif_text_crashed">Xray gặp sự cố liên tục; đã gỡ bỏ rule định tuyến.</string>
     <string name="notif_node">Node: %1$s</string>
     <string name="notif_stop">Tắt proxy</string>
     <string name="vpn_notif_text">Xray đang chạy (VpnService)</string>

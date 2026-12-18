@@ -8,6 +8,7 @@ import android.system.OsConstants;
 import org.json.JSONArray;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -116,15 +117,26 @@ final class SystemDnsServer {
             String seq = parseSeq(trimmed);
             String reply;
             try {
-                JSONArray dns = NetInfo.systemDnsServers(ctx);
-                StringBuilder sb = new StringBuilder();
-                for (int i = 0; i < dns.length(); i++) {
-                    String ip = dns.optString(i, "").trim();
-                    if (ip.isEmpty()) continue;
-                    if (sb.length() > 0) sb.append(',');
-                    sb.append(ip);
+                if (trimmed.regionMatches(true, 0, "refresh ", 0, 8)) {
+                    String rest = trimmed.substring(8).trim();
+                    int sp = rest.indexOf(' ');
+                    String payload = sp >= 0 ? rest.substring(sp + 1).trim() : "";
+                    int tab = payload.indexOf('\t');
+                    String cfgPath = tab >= 0 ? payload.substring(0, tab) : payload;
+                    String helperPath = tab >= 0 ? payload.substring(tab + 1) : "";
+                    String status = DnsRefresh.refresh(ctx, new File(cfgPath), new File(helperPath));
+                    reply = seq + " ok " + status;
+                } else {
+                    JSONArray dns = NetInfo.systemDnsServers(ctx);
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < dns.length(); i++) {
+                        String ip = dns.optString(i, "").trim();
+                        if (ip.isEmpty()) continue;
+                        if (sb.length() > 0) sb.append(',');
+                        sb.append(ip);
+                    }
+                    reply = seq + " " + sb;
                 }
-                reply = seq + " " + sb;
             } catch (Throwable t) {
                 reply = seq + " err " + t.getClass().getSimpleName();
             }
@@ -136,6 +148,12 @@ final class SystemDnsServer {
     private static String parseSeq(String req) {
         if (req.regionMatches(true, 0, "get", 0, 3)) {
             String rest = req.substring(3).trim();
+            int sp = rest.indexOf(' ');
+            String tok = sp >= 0 ? rest.substring(0, sp) : rest;
+            return tok.isEmpty() ? "0" : tok;
+        }
+        if (req.regionMatches(true, 0, "refresh", 0, 7)) {
+            String rest = req.substring(7).trim();
             int sp = rest.indexOf(' ');
             String tok = sp >= 0 ? rest.substring(0, sp) : rest;
             return tok.isEmpty() ? "0" : tok;

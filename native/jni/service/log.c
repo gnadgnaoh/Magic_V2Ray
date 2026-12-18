@@ -8,13 +8,17 @@
 #include <unistd.h>
 
 static int g_logfd = -1, g_pipefd = -1;
+static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned g_log_writes = 0;
 
 void log_open(void)
 {
+    pthread_mutex_lock(&g_log_mu);
     struct stat st;
-    if (stat(SERVICE_LOG, &st) == 0 && st.st_size > 1048576)
+    if (stat(SERVICE_LOG, &st) == 0 && st.st_size > (4 * 1024 * 1024))
         rename(SERVICE_LOG, SERVICE_LOG ".1");
     g_logfd = open(SERVICE_LOG, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    pthread_mutex_unlock(&g_log_mu);
 }
 
 void log_attach_fd(int fd) { g_pipefd = fd; }
@@ -34,7 +38,19 @@ void log_msg(const char *fmt, ...)
                      tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
                      tm.tm_sec, ts.tv_nsec / 1000, msg);
     if (n >= (int)sizeof line) n = sizeof line - 1;
-    if (g_logfd >= 0) (void)!write(g_logfd, line, n);
+    pthread_mutex_lock(&g_log_mu);
+    if (g_logfd >= 0) {
+        if ((++g_log_writes & 255u) == 0) {
+            struct stat st;
+            if (fstat(g_logfd, &st) == 0 && st.st_size > (4 * 1024 * 1024)) {
+                close(g_logfd);
+                rename(SERVICE_LOG, SERVICE_LOG ".1");
+                g_logfd = open(SERVICE_LOG, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+            }
+        }
+        if (g_logfd >= 0) (void)!write(g_logfd, line, n);
+    }
     else (void)!write(2, line, n);
     if (g_pipefd >= 0) (void)!write(g_pipefd, line, n); /* < PIPE_BUF => atomic */
+    pthread_mutex_unlock(&g_log_mu);
 }

@@ -545,41 +545,60 @@ function convert_chain_hops_to_xray_json(hops, optional_settings, is_nonroot = f
         return JSON.stringify({ error: "A proxy chain supports at most " + CHAIN_MAX_HOPS + " hops" }, null, 2);
     }
 
-    // Parse each hop individually — reuse existing single-URI logic
-    const configs = [];
-    for (let i = 0; i < hops.length; i++) {
+    // Parse hops 0..N-2 as outbounds only (no redundant DNS/hosts/routing builds);
+    // build the full config once for the exit hop (last) and prepend earlier hops.
+    const lastIdx = hops.length - 1;
+    const outs = [];
+    for (let i = 0; i < lastIdx; i++) {
         const uri = String(hops[i] || '').trim();
         if (!uri) return JSON.stringify({ error: "Hop " + (i + 1) + " is empty" }, null, 2);
         if (/^chain:\/\//i.test(uri)) {
             return JSON.stringify({ error: "Hop " + (i + 1) + ": a proxy chain cannot be used as a hop" }, null, 2);
         }
-        const str = convert_uri_to_xray_json(uri, optional_settings, is_nonroot);
-        let cfg;
-        try { cfg = JSON.parse(str); } catch (e) { return str; }
-        if (cfg.error) return str;
-        if (!Array.isArray(cfg.outbounds) || !cfg.outbounds[0]) {
-            return JSON.stringify({ error: "Hop " + (i + 1) + " has no outbound" }, null, 2);
+        const built = buildOutboundFromUri(uri, optional_settings, is_nonroot, i > 0);
+        if (!built || built.error || !built.outbound) {
+            return JSON.stringify({ error: (built && built.error) || ("Hop " + (i + 1) + " has no outbound") }, null, 2);
         }
-        configs.push(cfg);
+        outs.push(built.outbound);
     }
+    const lastUri = String(hops[lastIdx] || '').trim();
+    if (!lastUri) return JSON.stringify({ error: "Hop " + (lastIdx + 1) + " is empty" }, null, 2);
+    if (/^chain:\/\//i.test(lastUri)) {
+        return JSON.stringify({ error: "Hop " + (lastIdx + 1) + ": a proxy chain cannot be used as a hop" }, null, 2);
+    }
+    const lastStr = convert_uri_to_xray_json(lastUri, optional_settings ? Object.assign({}, optional_settings, { fragment: false }) : optional_settings, is_nonroot);
+    let finalConfig;
+    try { finalConfig = JSON.parse(lastStr); } catch (e) { return lastStr; }
+    if (finalConfig.error) return lastStr;
+    if (!Array.isArray(finalConfig.outbounds) || !finalConfig.outbounds[0]) {
+        return JSON.stringify({ error: "Hop " + (lastIdx + 1) + " has no outbound" }, null, 2);
+    }
+    outs.push(finalConfig.outbounds[0]);
 
-    // Extract the outbound objects parsed by convert_uri_to_xray_json
-    // (first element is always the proxy outbound)
-    const outs = configs.map(c => c.outbounds[0]);
+    // Extract the outbound objects (exit hop is last)
     const last = outs.length - 1;
     outs.forEach((o, i) => {
         o.tag = (i === last) ? "proxy" : "proxy-hop" + (i + 1);
         o.streamSettings = o.streamSettings || {};
         o.streamSettings.sockopt = o.streamSettings.sockopt || {};
-        // Hop 1 dials the internet directly; hop k dials through hop k-1.
-        o.streamSettings.sockopt.dialerProxy = (i === 0) ? "direct" : outs[i - 1].tag;
+        if (o.protocol === "wireguard" && o.settings && o.settings.noKernelTun === undefined) {
+            o.settings.noKernelTun = true;
+        }
+        if (i === 0) {
+            // Entry hop dials directly: replace dialerProxy:"direct" with sockopt UseIP + happyEyeballs.
+            if (o.protocol !== "wireguard" && o.protocol !== "freedom") {
+                delete o.streamSettings.sockopt.dialerProxy;
+                if (o.streamSettings.sockopt.domainStrategy === undefined) o.streamSettings.sockopt.domainStrategy = "UseIP";
+                if (o.streamSettings.sockopt.happyEyeballs === undefined) o.streamSettings.sockopt.happyEyeballs = { ...FREEDOM_HAPPY_EYEBALLS };
+            } else {
+                o.streamSettings.sockopt.dialerProxy = "direct";
+            }
+        } else {
+            // Tunneled hop dials through hop i-1.
+            o.streamSettings.sockopt.dialerProxy = outs[i - 1].tag;
+        }
     });
 
-    // Base the final config on the exit hop's full config (log/dns/inbounds/routing
-    // are identical between the single-hop conversions since all were built from
-    // the same optional_settings) and swap in the multi-hop outbound chain ahead of
-    // its own direct/block outbounds.
-    const finalConfig = configs[last];
     finalConfig.outbounds = [...outs.slice().reverse(), ...finalConfig.outbounds.slice(1)];
 
     return JSON.stringify(finalConfig, null, 2);
@@ -798,10 +817,10 @@ function _buildRuleNodeOutbounds(settings) {
                 outs = _chainTaggedOutbounds(rawUri, tag, k => tag + "-hop" + (k + 1), inner);
                 if (!outs) return;
             } else {
-                cfg = JSON.parse(convert_uri_to_xray_json(rawUri, inner));
-                if (cfg.error || !Array.isArray(cfg.outbounds) || !cfg.outbounds[0]) return;
-                cfg.outbounds[0].tag = tag;
-                outs = [cfg.outbounds[0]];
+                const built = buildOutboundFromUri(rawUri, inner);
+                if (!built || built.error || !built.outbound) return;
+                built.outbound.tag = tag;
+                outs = [built.outbound];
             }
             result.outbounds.push(...outs);
             result.tagByRemark[remark] = tag;
@@ -847,10 +866,10 @@ function _buildExtRuleOutbounds(settings) {
                 outs = _chainTaggedOutbounds(rawUri, tag, k => tag + "-hop" + (k + 1), inner);
                 if (!outs) return;
             } else {
-                const cfg = JSON.parse(convert_uri_to_xray_json(rawUri, inner));
-                if (cfg.error || !Array.isArray(cfg.outbounds) || !cfg.outbounds[0]) return;
-                cfg.outbounds[0].tag = tag;
-                outs = [cfg.outbounds[0]];
+                const built = buildOutboundFromUri(rawUri, inner);
+                if (!built || built.error || !built.outbound) return;
+                built.outbound.tag = tag;
+                outs = [built.outbound];
             }
             result.outbounds.push(...outs);
             result.tagByName[name] = tag;
@@ -891,10 +910,10 @@ function _nodeUriToTaggedOutbounds(rawUri, tag, hopTag, inner) {
             // Entry hop keeps `hopTag` (as before); further hops get `hopTag-2`, `hopTag-3`, ...
             return _chainTaggedOutbounds(rawUri, tag, k => k === 0 ? hopTag : `${hopTag}-${k + 1}`, inner);
         }
-        const cfg = JSON.parse(convert_uri_to_xray_json(rawUri, inner));
-        if (cfg.error || !Array.isArray(cfg.outbounds) || !cfg.outbounds[0]) return null;
-        cfg.outbounds[0].tag = tag;
-        return [cfg.outbounds[0]];
+        const built = buildOutboundFromUri(rawUri, inner);
+        if (!built || built.error || !built.outbound) return null;
+        built.outbound.tag = tag;
+        return [built.outbound];
     } catch (e) {
         return null;
     }
@@ -927,13 +946,24 @@ function _buildPolicyGroupOutbounds(settings) {
 
         const type = POLICY_GROUP_TYPES.includes(g.type) ? g.type : "random";
         const tag = `pgb-${g.id}`;
+        const strategy = { type: type };
+        if (type === "leastLoad") {
+            const st = {};
+            const exp = parseInt(g.expected, 10);
+            if (exp > 0) st.expected = exp;
+            const rtt = String(g.maxRTT || "").trim();
+            if (rtt) st.maxRTT = /^\d+$/.test(rtt) ? `${rtt}ms` : rtt;
+            const tol = parseFloat(g.tolerance);
+            if (!isNaN(tol) && tol > 0 && tol <= 1) st.tolerance = tol;
+            if (Object.keys(st).length) strategy.settings = st;
+        }
         result.balancers.push({
             tag: tag,
             selector: [prefix],
             // If every member is observed dead, fall back to the main node
             // rather than dropping traffic.
             fallbackTag: "proxy",
-            strategy: { type: type }
+            strategy: strategy
         });
         result.balancerTagById[g.id] = tag;
         if (type === "leastPing") pingSubjects.push(prefix);
@@ -1243,8 +1273,8 @@ function _bpfFlowToken(settings) {
 // below 1024, so the plain-VLESS pool (80) gets +50000, and socks-test-in moves to the random loopback endpoint
 // of this install (vars.js) so that other apps cannot find it by probing a well-known port. The APK pins that
 // inbound again when it starts xray (NonRootEnv.runtimeConfig), so a stale config can never leave it elsewhere.
-function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
-    const settings = optional_settings || {
+function _defaultGenSettings(optional_settings) {
+    return optional_settings || {
         loglevel: "none",
         sniffing: true,
         routeOnly: false,
@@ -1274,16 +1304,134 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
         directDnsDomains: DEFAULT_DIRECT_DNS_DOMAINS,
         routingRules: []
     };
+}
 
+// Resolves TLS/REALITY SNI with fallback: explicit sni -> first domain in transportHost -> serverAddr (if domain).
+function _resolveSni(explicitSni, transportHost, serverAddr) {
+    const s = String(explicitSni || "").trim();
+    if (s) return s;
+    const hosts = String(transportHost || "").split(",").map(x => unwrapIPv6(x.trim())).filter(Boolean);
+    const firstDomainHost = hosts.find(h => !isIpAddr(h));
+    if (firstDomainHost) return firstDomainHost;
+    const srv = unwrapIPv6(String(serverAddr || "").trim());
+    if (srv && !isIpAddr(srv)) return srv;
+    return hosts[0] || "";
+}
+
+// Unified transport + TLS/REALITY builder shared by VMess, VLESS, Trojan, and Shadowsocks.
+function _populateStreamSettings(streamSettings, opts, proto, serverAddr) {
+    let net = String(opts.net || "tcp").trim().toLowerCase();
+    const sec = String(opts.security || "none").trim().toLowerCase();
+
+    if (net === "h2" || net === "h3" || net === "http" || net === "quic") {
+        throw new Error(`Transport "${net}" was removed in Xray-core; use XHTTP (splithttp) instead`);
+    }
+    if (net === "mkcp") net = "kcp";
+    else if (net === "splithttp") net = "xhttp";
+
+    streamSettings.network = net;
+    streamSettings.security = sec;
+
+    let transportHost = "";
+    if (net === "tcp") {
+        const headerType = opts.headerType || "none";
+        if (headerType && headerType !== "none") {
+            const tcpHeader = { type: headerType };
+            if (headerType === "http") {
+                const httpPath = opts.path || "/";
+                const httpHost = opts.host || "";
+                transportHost = httpHost;
+                tcpHeader.request = {
+                    path: httpPath.split(","),
+                    headers: httpHost ? { Host: httpHost.split(",") } : {}
+                };
+            }
+            streamSettings.tcpSettings = { header: tcpHeader };
+        }
+    } else if (net === "kcp") {
+        // Xray-core KCPConfig ignores header/seed; obfuscation & header live in finalmask.udp (mkcp-legacy).
+        streamSettings.kcpSettings = {};
+        const udpMasks = [];
+        udpMasks.push(opts.seed
+            ? { type: "mkcp-legacy", settings: { value: opts.seed } }
+            : { type: "mkcp-legacy" });
+        const ht = opts.headerType || "none";
+        if (ht && ht !== "none") {
+            const kcpHeaderType = ht === "wechat-video" ? "wechat" : ht;
+            const hs = { header: kcpHeaderType };
+            if (kcpHeaderType === "dns" && opts.host) hs.value = opts.host;
+            udpMasks.push({ type: "mkcp-legacy", settings: hs });
+        }
+        _mergeFinalMask(streamSettings, { udp: udpMasks });
+    } else if (net === "ws") {
+        transportHost = opts.host || "";
+        streamSettings.wsSettings = {
+            path: opts.path || "/",
+            host: transportHost,
+            heartbeatPeriod: 30
+        };
+    } else if (net === "httpupgrade") {
+        transportHost = opts.host || "";
+        streamSettings.httpupgradeSettings = {
+            path: opts.path || "/",
+            host: transportHost
+        };
+    } else if (net === "xhttp") {
+        transportHost = opts.host || "";
+        const xhttpSettings = {
+            path: opts.path || "/",
+            host: transportHost
+        };
+        if (opts.mode && opts.mode !== "auto") xhttpSettings.mode = opts.mode;
+        if (opts.extra) {
+            try {
+                Object.assign(xhttpSettings, typeof opts.extra === "string" ? JSON.parse(opts.extra) : opts.extra);
+            } catch (e) {}
+        }
+        streamSettings.xhttpSettings = xhttpSettings;
+    } else if (net === "grpc") {
+        transportHost = opts.authority || "";
+        streamSettings.grpcSettings = {
+            serviceName: opts.serviceName || opts.path || "",
+            multiMode: opts.mode === "multi",
+            ...(opts.authority ? { authority: opts.authority } : {})
+        };
+    } else if (net === "xdrive") {
+        if (proto !== "vless") throw new Error("xdrive transport requires VLESS");
+        streamSettings.xdriveSettings = _buildXdriveSettings(opts.params || new URLSearchParams());
+    }
+
+    if (sec === "tls" || sec === "reality") {
+        const sni = _resolveSni(opts.sni, transportHost, serverAddr);
+        if (sec === "reality") {
+            streamSettings.realitySettings = {
+                serverName: sni,
+                fingerprint: opts.fp || "chrome",
+                publicKey: opts.pbk || "",
+                shortId: opts.sid || "",
+                spiderX: opts.spx || "",
+                ...(opts.pqv ? { mldsa65Verify: opts.pqv } : {})
+            };
+        } else {
+            streamSettings.tlsSettings = {
+                serverName: sni,
+                alpn: opts.alpn ? String(opts.alpn).split(",").map(s => s.trim()).filter(Boolean) : undefined,
+                ...(opts.fp ? { fingerprint: opts.fp } : {}),
+                // "allowInsecure" was removed by Xray-core; never emit it into config.json.
+                ...(opts.ech ? { echConfigList: opts.ech } : {}),
+                ...(opts.vcn ? { verifyPeerCertByName: opts.vcn } : {}),
+                ...(opts.pcs ? { pinnedPeerCertSha256: opts.pcs } : {})
+            };
+        }
+    }
+}
+
+// Builds a single Xray outbound from a share URI without constructing DNS/inbounds/routing.
+// Returns { outbound, isDirectOnly } or { error }.
+function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAutoFragment = false) {
+    const settings = _defaultGenSettings(optional_settings);
     let outbound = null;
-    uri = uri.trim();
-    uri = normalizeUriIPv6Host(uri);
-
-    // Built-in "no proxy" node (freedom://…): xray-core is used purely as a
-    // router. The `proxy` outbound is a freedom outbound, so both `proxy` and
-    // `direct` egress on the underlying network; xray itself runs as the
-    // bypassed uid (no sockopt.mark needed), exactly like the real `direct`
-    // outbound built further down.
+    uri = normalizeUriIPv6Host(String(uri || "").trim());
     const isDirectOnly = /^freedom:\/\//i.test(uri);
 
     try {
@@ -1299,226 +1447,104 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
                 }
             };
         } else if (uri.startsWith('vmess://')) {
-            // Strip any #remark fragment before decoding — some providers append one.
             const vmessPayload = uri.substring(8).split('#')[0];
             const vmessJson = tryDecodeBase64(vmessPayload);
             if (!vmessJson) throw new Error("Cannot parse VMESS Base64");
             const c = JSON.parse(vmessJson);
             if (!c) throw new Error("Cannot parse VMESS Base64");
-            
+            const vmessHost = unwrapIPv6(c.add);
+
             outbound = {
                 tag: "proxy",
                 protocol: "vmess",
                 settings: {
                     vnext: [{
-                        address: c.add,
+                        address: vmessHost,
                         port: +c.port,
-                        users: [{ 
-                            id: c.id, 
-                            alterId: +c.aid || 0 
+                        users: [{
+                            id: c.id,
+                            alterId: +c.aid || 0,
+                            security: c.scy || "auto"
                         }]
                     }]
                 },
                 streamSettings: {
-                    network: c.net || "tcp",
-                    security: c.tls || "none",
                     sockopt: { "dialerProxy": "direct" }
                 }
             };
-
-            if (c.tls === 'tls') {
-                outbound.streamSettings.tlsSettings = {
-                    serverName: c.sni || "",
-                    alpn: c.alpn ? c.alpn.split(',') : undefined,
-                    // "allowInsecure" was removed by Xray-core; never emit it into config.json.
-                    ...(c.ech ? { echConfigList: c.ech } : {}),
-                    ...(c.vcn ? { verifyPeerCertByName: c.vcn } : {})
-                };
-                const nodePcs = c.pcs;
-                if (nodePcs) {
-                    outbound.streamSettings.tlsSettings.pinnedPeerCertSha256 = nodePcs;
-                }
-            }
-
-            const vmessNet = c.net || "tcp";
-
-            if (vmessNet === 'tcp') {
-                if (c.type && c.type !== 'none') {
-                    const tcpHeader = { type: c.type };
-                    if (c.type === 'http') {
-                        tcpHeader.request = {
-                            path: c.path ? c.path.split(',') : ["/"],
-                            headers: c.host ? { Host: c.host.split(',') } : {}
-                        };
-                    }
-                    outbound.streamSettings.tcpSettings = { header: tcpHeader };
-                }
-            } else if (vmessNet === 'kcp' || vmessNet === 'mkcp') {
-                outbound.streamSettings.kcpSettings = {
-                    header: { type: c.type || "none" },
-                    ...(c.seed ? { seed: c.seed } : {})
-                };
-            } else if (vmessNet === 'ws') {
-                outbound.streamSettings.wsSettings = {
-                    path: c.path || "/",
-                    headers: { Host: c.host || "" },
-                    heartbeatPeriod: 30
-                };
-            } else if (vmessNet === 'httpupgrade') {
-                outbound.streamSettings.httpupgradeSettings = {
-                    path: c.path || "/",
-                    host: c.host || ""
-                };
-            } else if (vmessNet === 'xhttp' || vmessNet === 'splithttp') {
-                const xhttpSettings = {
-                    path: c.path || "/",
-                    host: c.host || ""
-                };
-                if (c.mode && c.mode !== 'auto') xhttpSettings.mode = c.mode;
-                if (c.extra) { try { Object.assign(xhttpSettings, typeof c.extra === 'string' ? JSON.parse(c.extra) : c.extra); } catch(e) {} }
-                outbound.streamSettings.xhttpSettings = xhttpSettings;
-            } else if (vmessNet === 'h2' || vmessNet === 'http') {
-                outbound.streamSettings.httpSettings = {
-                    path: c.path || "/",
-                    host: c.host ? c.host.split(',').map(h => h.trim()) : []
-                };
-            } else if (vmessNet === 'grpc') {
-                outbound.streamSettings.grpcSettings = {
-                    serviceName: c.path || "",
-                    multiMode: c.mode === 'multi',
-                    ...(c.authority ? { authority: c.authority } : {})
-                };
-            } else if (vmessNet === 'quic') {
-                outbound.streamSettings.quicSettings = {
-                    header: { type: c.type || "none" }
-                };
-            }
+            _populateStreamSettings(outbound.streamSettings, {
+                net: c.net || "tcp",
+                security: c.tls || "none",
+                headerType: c.type || "none",
+                host: c.host || "",
+                path: c.path || "",
+                seed: c.seed || "",
+                mode: c.mode || "",
+                extra: c.extra || "",
+                authority: c.authority || "",
+                serviceName: c.path || "",
+                sni: c.sni || "",
+                alpn: c.alpn || "",
+                fp: c.fp || "",
+                ech: c.ech || "",
+                vcn: c.vcn || "",
+                pcs: c.pcs || "",
+                pbk: c.pbk || "",
+                sid: c.sid || "",
+                spx: c.spx || "",
+                pqv: c.pqv || ""
+            }, "vmess", vmessHost);
         }
         else if (uri.startsWith('vless://') || uri.startsWith('trojan://')) {
             const proto = uri.startsWith('vless://') ? 'vless' : 'trojan';
-            // Fix parser on old Chrome
             const fakeHttpUri = uri.replace(/^(vless|trojan):\/\//i, 'https://');
             const u = new URL(fakeHttpUri);
             const p = new URLSearchParams(u.search);
             const user = decodeURIComponent(u.username);
             const host = unwrapIPv6(u.hostname);
             const port = +u.port || 443;
-            const net = p.get('type') || 'tcp';
-            const sec = p.get('security') || 'none';
+            const net = (p.get('type') || 'tcp').toLowerCase();
+            const sec = (p.get('security') || 'none').toLowerCase();
+            const rawFlow = p.get('flow') || undefined;
+            const allowFlow = (net === 'tcp' || net === 'raw') && (sec === 'tls' || sec === 'reality');
 
             outbound = {
                 tag: "proxy",
                 protocol: proto,
-                settings: proto === 'trojan' 
+                settings: proto === 'trojan'
                     ? { servers: [{ address: host, port, password: user }] }
-                    // VLESS Encryption (post-quantum, XTLS/Xray-core#5067): the
-                    // outbound-side counterpart of the inbound `decryption`
-                    // field. Empty/absent means the feature is off — same as
-                    // the previous hardcoded "none".
-                    : { vnext: [{ address: host, port, users: [{ id: user, encryption: p.get('encryption') || "none", flow: p.get('flow') || undefined }] }] },
-                streamSettings: { 
-                    network: net, 
-                    security: sec,
+                    : { vnext: [{ address: host, port, users: [{ id: user, encryption: p.get('encryption') || "none", flow: allowFlow ? rawFlow : undefined }] }] },
+                streamSettings: {
                     sockopt: { "dialerProxy": "direct" }
                 }
             };
-
-            if (sec === 'tls' || sec === 'reality') {
-                if (sec === 'reality') {
-                    outbound.streamSettings.realitySettings = {
-                        serverName: p.get('sni') || "",
-                        fingerprint: p.get('fp') || "chrome",
-                        publicKey: p.get('pbk') || "",
-                        shortId: p.get('sid') || "",
-                        spiderX: p.get('spx') || "",
-                        ...(p.get('pqv') ? { mldsa65Verify: p.get('pqv') } : {})
-                    };
-                } else {
-                    outbound.streamSettings.tlsSettings = {
-                        serverName: p.get('sni') || "",
-                        alpn: p.get('alpn') ? p.get('alpn').split(',') : undefined,
-                        fingerprint: p.get('fp') || undefined,
-                        // "allowInsecure" was removed by Xray-core; never emit it into config.json.
-                        ...(p.get('ech') ? { echConfigList: p.get('ech') } : {}),
-                        ...(p.get('vcn') ? { verifyPeerCertByName: p.get('vcn') } : {})
-                    };
-                    const nodePcs = p.get('pcs');
-                    if (nodePcs) {
-                        outbound.streamSettings.tlsSettings.pinnedPeerCertSha256 = nodePcs;
-                    }
-                }
-            }
-
-            if (net === 'tcp') {
-                const headerType = p.get('headerType') || 'none';
-                if (headerType && headerType !== 'none') {
-                    const tcpHeader = { type: headerType };
-                    if (headerType === 'http') {
-                        const httpPath = p.get('path') || '/';
-                        const httpHost = p.get('host') || '';
-                        tcpHeader.request = {
-                            path: httpPath.split(','),
-                            headers: httpHost ? { Host: httpHost.split(',') } : {}
-                        };
-                    }
-                    outbound.streamSettings.tcpSettings = { header: tcpHeader };
-                }
-            } else if (net === 'kcp' || net === 'mkcp') {
-                outbound.streamSettings.kcpSettings = {
-                    header: { type: p.get('headerType') || 'none' },
-                    ...(p.get('seed') ? { seed: p.get('seed') } : {})
-                };
-            } else if (net === 'ws') {
-                outbound.streamSettings.wsSettings = {
-                    path: p.get('path') || "/",
-                    host: p.get('host') || "",
-                    heartbeatPeriod: 30
-                };
-            } else if (net === 'httpupgrade') {
-                outbound.streamSettings.httpupgradeSettings = {
-                    path: p.get('path') || "/",
-                    host: p.get('host') || ""
-                };
-            } else if (net === 'xhttp' || net === 'splithttp') {
-                const xhttpSettings = {
-                    path: p.get('path') || "/",
-                    host: p.get('host') || ""
-                };
-                const mode = p.get('mode');
-                if (mode && mode !== 'auto') xhttpSettings.mode = mode;
-                const extra = p.get('extra');
-                if (extra) { try { Object.assign(xhttpSettings, JSON.parse(extra)); } catch(e) {} }
-                outbound.streamSettings.xhttpSettings = xhttpSettings;
-            } else if (net === 'h2' || net === 'http') {
-                outbound.streamSettings.httpSettings = {
-                    path: p.get('path') || "/",
-                    host: p.get('host') ? p.get('host').split(',').map(h => h.trim()) : []
-                };
-            } else if (net === 'grpc') {
-                outbound.streamSettings.grpcSettings = {
-                    serviceName: p.get('serviceName') || p.get('path') || "",
-                    multiMode: p.get('mode') === 'multi',
-                    ...(p.get('authority') ? { authority: p.get('authority') } : {})
-                };
-            } else if (net === 'xdrive') {
-                // XDRIVE only works with VLESS (+ encryption) and mux; Xray
-                // refuses to start otherwise (Xray-core PR #7182).
-                if (proto !== 'vless') throw new Error('xdrive transport requires VLESS');
-                outbound.streamSettings.xdriveSettings = _buildXdriveSettings(p);
-            }
+            _populateStreamSettings(outbound.streamSettings, {
+                net,
+                security: sec,
+                headerType: p.get('headerType') || 'none',
+                host: p.get('host') || '',
+                path: p.get('path') || '',
+                seed: p.get('seed') || '',
+                mode: p.get('mode') || '',
+                extra: p.get('extra') || '',
+                authority: p.get('authority') || '',
+                serviceName: p.get('serviceName') || '',
+                sni: p.get('sni') || '',
+                alpn: p.get('alpn') || '',
+                fp: p.get('fp') || '',
+                ech: p.get('ech') || '',
+                vcn: p.get('vcn') || '',
+                pcs: p.get('pcs') || '',
+                pbk: p.get('pbk') || '',
+                sid: p.get('sid') || '',
+                spx: p.get('spx') || '',
+                pqv: p.get('pqv') || '',
+                params: p
+            }, proto, host);
         }
         else if (uri.startsWith('ss://') || uri.startsWith('shadowsocks://')) {
             const schemeEnd = uri.indexOf('://') + 3;
-            // Extract user info portion (before the @). Use the *last* @: a
-            // plain-text (non-base64) userinfo whose password contains a
-            // literal, un-percent-encoded '@' would otherwise get split at
-            // the wrong position, corrupting both password and host.
             let atIdx = uri.lastIndexOf('@');
-            // Legacy pre-SIP002 form: the ENTIRE "method:password@host:port"
-            // is base64-encoded, so there's no literal '@' in the URI at
-            // all (it's hidden inside the encoded blob). Decode the whole
-            // payload first and locate the '@' inside that instead of
-            // rejecting the URI outright.
             let decodedWhole = null;
             if (atIdx === -1) {
                 const wholePayload = uri.substring(schemeEnd).replace(/#.*$/, '').replace(/\?.*$/, '');
@@ -1530,7 +1556,6 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
 
             let method, password, ssHost, ssPort, ssQueryStr;
             if (decodedWhole !== null) {
-                // decodedWhole = "method:password@host:port"
                 const dAt = decodedWhole.lastIndexOf('@');
                 const userPart = decodedWhole.substring(0, dAt);
                 const hostPort = decodedWhole.substring(dAt + 1);
@@ -1543,24 +1568,18 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
                 ssQueryStr = '';
             } else {
                 const rawUserPart = uri.substring(schemeEnd, atIdx);
-                // Try base64-decode first; fall back to plain text
-                try {
-                    const decoded = decodeBase64(rawUserPart);
-                    if (decoded && decoded.includes(':')) {
-                        const ci = decoded.indexOf(':');
-                        method = decoded.substring(0, ci);
-                        password = decoded.substring(ci + 1);
-                    } else {
-                        throw new Error("not base64 method:pass");
-                    }
-                } catch {
-                    // Plain-text method:password (URL-encoded)
-                    const plain = decodeURIComponent(rawUserPart);
-                    const ci = plain.indexOf(':');
-                    method = ci !== -1 ? plain.substring(0, ci) : plain;
-                    password = ci !== -1 ? plain.substring(ci + 1) : "";
+                let unescapedUserPart = rawUserPart;
+                try { unescapedUserPart = decodeURIComponent(rawUserPart); } catch (e) {}
+                const decoded = tryDecodeBase64(unescapedUserPart);
+                if (decoded && decoded.includes(':') && /^[A-Za-z0-9_+-]+$/.test(decoded.substring(0, decoded.indexOf(':')))) {
+                    const ci = decoded.indexOf(':');
+                    method = decoded.substring(0, ci);
+                    password = decoded.substring(ci + 1);
+                } else {
+                    const ci = unescapedUserPart.indexOf(':');
+                    method = ci !== -1 ? unescapedUserPart.substring(0, ci) : unescapedUserPart;
+                    password = ci !== -1 ? unescapedUserPart.substring(ci + 1) : "";
                 }
-                // Parse host:port from after-@ portion (strip fragment, keep query for plugin parsing)
                 let afterAt = uri.substring(atIdx + 1).replace(/#.*$/, '');
                 const qIdx = afterAt.indexOf('?');
                 const hostPort = qIdx !== -1 ? afterAt.substring(0, qIdx) : afterAt;
@@ -1590,137 +1609,66 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
             if (ssQueryStr) {
                 const ssParams = new URLSearchParams(ssQueryStr);
                 const netType = ssParams.get('type');
-
                 if (netType) {
-                    // Extended format (this project's own convention, same shape as
-                    // vless/trojan): ?type=...&security=...&... — supports the full
-                    // range of Xray transports (tcp/kcp/ws/httpupgrade/xhttp/h2/grpc)
-                    // and security layers (tls/reality) for Shadowsocks outbounds.
-                    const net = netType || 'tcp';
-                    const sec = ssParams.get('security') || 'none';
-                    outbound.streamSettings.network = net;
-                    outbound.streamSettings.security = sec;
-
-                    if (sec === 'tls' || sec === 'reality') {
-                        if (sec === 'reality') {
-                            outbound.streamSettings.realitySettings = {
-                                serverName: ssParams.get('sni') || "",
-                                fingerprint: ssParams.get('fp') || "chrome",
-                                publicKey: ssParams.get('pbk') || "",
-                                shortId: ssParams.get('sid') || "",
-                                spiderX: ssParams.get('spx') || "",
-                                ...(ssParams.get('pqv') ? { mldsa65Verify: ssParams.get('pqv') } : {})
-                            };
-                        } else {
-                            outbound.streamSettings.tlsSettings = {
-                                serverName: ssParams.get('sni') || "",
-                                alpn: ssParams.get('alpn') ? ssParams.get('alpn').split(',') : undefined,
-                                fingerprint: ssParams.get('fp') || undefined,
-                                // "allowInsecure" was removed by Xray-core; never emit it into config.json.
-                                ...(ssParams.get('ech') ? { echConfigList: ssParams.get('ech') } : {}),
-                                ...(ssParams.get('vcn') ? { verifyPeerCertByName: ssParams.get('vcn') } : {})
-                            };
-                            const nodePcs = ssParams.get('pcs');
-                            if (nodePcs) {
-                                outbound.streamSettings.tlsSettings.pinnedPeerCertSha256 = nodePcs;
-                            }
-                        }
-                    }
-
-                    if (net === 'tcp') {
-                        const headerType = ssParams.get('headerType') || 'none';
-                        if (headerType && headerType !== 'none') {
-                            const tcpHeader = { type: headerType };
-                            if (headerType === 'http') {
-                                const httpPath = ssParams.get('path') || '/';
-                                const httpHost = ssParams.get('host') || '';
-                                tcpHeader.request = {
-                                    path: httpPath.split(','),
-                                    headers: httpHost ? { Host: httpHost.split(',') } : {}
-                                };
-                            }
-                            outbound.streamSettings.tcpSettings = { header: tcpHeader };
-                        }
-                    } else if (net === 'kcp' || net === 'mkcp') {
-                        outbound.streamSettings.kcpSettings = {
-                            header: { type: ssParams.get('headerType') || 'none' },
-                            ...(ssParams.get('seed') ? { seed: ssParams.get('seed') } : {})
-                        };
-                    } else if (net === 'ws') {
-                        outbound.streamSettings.wsSettings = {
-                            path: ssParams.get('path') || "/",
-                            host: ssParams.get('host') || "",
-                            heartbeatPeriod: 30
-                        };
-                    } else if (net === 'httpupgrade') {
-                        outbound.streamSettings.httpupgradeSettings = {
-                            path: ssParams.get('path') || "/",
-                            host: ssParams.get('host') || ""
-                        };
-                    } else if (net === 'xhttp' || net === 'splithttp') {
-                        const xhttpSettings = {
-                            path: ssParams.get('path') || "/",
-                            host: ssParams.get('host') || ""
-                        };
-                        const mode = ssParams.get('mode');
-                        if (mode && mode !== 'auto') xhttpSettings.mode = mode;
-                        const extra = ssParams.get('extra');
-                        if (extra) { try { Object.assign(xhttpSettings, JSON.parse(extra)); } catch(e) {} }
-                        outbound.streamSettings.xhttpSettings = xhttpSettings;
-                    } else if (net === 'h2' || net === 'http') {
-                        outbound.streamSettings.httpSettings = {
-                            path: ssParams.get('path') || "/",
-                            host: ssParams.get('host') ? ssParams.get('host').split(',').map(h => h.trim()) : []
-                        };
-                    } else if (net === 'grpc') {
-                        outbound.streamSettings.grpcSettings = {
-                            serviceName: ssParams.get('serviceName') || ssParams.get('path') || "",
-                            multiMode: ssParams.get('mode') === 'multi',
-                            ...(ssParams.get('authority') ? { authority: ssParams.get('authority') } : {})
-                        };
-                    }
+                    _populateStreamSettings(outbound.streamSettings, {
+                        net: netType || 'tcp',
+                        security: ssParams.get('security') || 'none',
+                        headerType: ssParams.get('headerType') || 'none',
+                        host: ssParams.get('host') || '',
+                        path: ssParams.get('path') || '',
+                        seed: ssParams.get('seed') || '',
+                        mode: ssParams.get('mode') || '',
+                        extra: ssParams.get('extra') || '',
+                        authority: ssParams.get('authority') || '',
+                        serviceName: ssParams.get('serviceName') || '',
+                        sni: ssParams.get('sni') || '',
+                        alpn: ssParams.get('alpn') || '',
+                        fp: ssParams.get('fp') || '',
+                        ech: ssParams.get('ech') || '',
+                        vcn: ssParams.get('vcn') || '',
+                        pcs: ssParams.get('pcs') || '',
+                        pbk: ssParams.get('pbk') || '',
+                        sid: ssParams.get('sid') || '',
+                        spx: ssParams.get('spx') || '',
+                        pqv: ssParams.get('pqv') || '',
+                        params: ssParams
+                    }, "shadowsocks", ssHost);
                 } else {
-                    // Legacy SIP003 plugin= convention (e.g.
-                    // plugin=v2ray-plugin;tls;host=...;path=...), still understood
-                    // for backward compatibility with subscriptions from other
-                    // panels. Xray-core doesn't spawn the plugin binary; instead the
-                    // plugin's underlying transport (websocket, optionally over
-                    // TLS) is expressed natively via streamSettings.
                     const pluginStr = ssParams.get('plugin');
                     if (pluginStr) {
                         const pluginParts = pluginStr.split(';');
-                        const pluginName = pluginParts[0];
+                        const pluginName = pluginParts[0].trim();
+                        const pOpts = {};
+                        for (let i = 1; i < pluginParts.length; i++) {
+                            const seg = pluginParts[i];
+                            if (!seg) continue;
+                            const eqIdx = seg.indexOf('=');
+                            if (eqIdx === -1) pOpts[seg] = true;
+                            else pOpts[seg.substring(0, eqIdx)] = seg.substring(eqIdx + 1);
+                        }
                         if (pluginName === 'v2ray-plugin') {
-                            const pOpts = {};
-                            for (let i = 1; i < pluginParts.length; i++) {
-                                const seg = pluginParts[i];
-                                if (!seg) continue;
-                                const eqIdx = seg.indexOf('=');
-                                if (eqIdx === -1) {
-                                    pOpts[seg] = true;
-                                } else {
-                                    pOpts[seg.substring(0, eqIdx)] = seg.substring(eqIdx + 1);
-                                }
+                            if (pOpts.mode === 'quic') {
+                                throw new Error('Transport "quic" was removed in Xray-core; use XHTTP (splithttp) instead');
                             }
-                            const pluginNet = pOpts.mode === 'quic' ? 'quic' : 'ws';
-                            outbound.streamSettings.network = pluginNet;
-                            if (pOpts.tls) {
-                                outbound.streamSettings.security = 'tls';
-                                outbound.streamSettings.tlsSettings = {
-                                    serverName: pOpts.host || ssHost
-                                    // "allowInsecure" was removed by Xray-core; never emit it into config.json.
-                                };
-                            }
-                            if (pluginNet === 'ws') {
-                                outbound.streamSettings.wsSettings = {
-                                    path: pOpts.path || '/',
-                                    headers: pOpts.host ? { Host: pOpts.host } : {},
-                                    heartbeatPeriod: 30
-                                };
-                            } else if (pluginNet === 'quic') {
-                                outbound.streamSettings.quicSettings = {
-                                    header: { type: 'none' }
-                                };
+                            _populateStreamSettings(outbound.streamSettings, {
+                                net: 'ws',
+                                security: pOpts.tls ? 'tls' : 'none',
+                                host: pOpts.host || '',
+                                path: pOpts.path || '/',
+                                sni: pOpts.sni || pOpts.host || ssHost
+                            }, "shadowsocks", ssHost);
+                        } else if (pluginName === 'obfs-local' || pluginName === 'simple-obfs') {
+                            const obfsMode = String(pOpts.obfs || '').toLowerCase();
+                            if (obfsMode === 'http') {
+                                _populateStreamSettings(outbound.streamSettings, {
+                                    net: 'tcp',
+                                    security: 'none',
+                                    headerType: 'http',
+                                    host: pOpts['obfs-host'] || '',
+                                    path: pOpts['obfs-uri'] || '/'
+                                }, "shadowsocks", ssHost);
+                            } else if (obfsMode === 'tls') {
+                                throw new Error('SIP003 simple-obfs tls mode is not supported by Xray-core');
                             }
                         }
                     }
@@ -1728,11 +1676,10 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
             }
         }
         else if (uri.startsWith('wg://') || uri.startsWith('wireguard://')) {
-            // Fix parser on old Chrome
             const fakeHttpUri = uri.replace(/^(wg|wireguard):\/\//i, 'https://');
             const u = new URL(fakeHttpUri);
             const p = new URLSearchParams(u.search);
-            
+
             outbound = {
                 tag: "proxy",
                 protocol: "wireguard",
@@ -1761,44 +1708,26 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
             }
         }
         else if (uri.startsWith('hy2://') || uri.startsWith('hysteria2://')) {
-            // Fix parser on old Chrome
             const fakeHttpUri = uri.replace(/^(hy2|hysteria2):\/\//i, 'https://');
             const u = new URL(fakeHttpUri);
             const p = new URLSearchParams(u.search);
             const hyHost = unwrapIPv6(u.hostname);
 
-            // Xray-core's "settings" block for protocol "hysteria" only carries
-            // the connection target — auth lives under streamSettings.hysteriaSettings,
-            // and everything packet-level (brutal congestion, salamander/gecko
-            // obfs, UDP port hopping) lives under streamSettings.finalmask.
-            const hy2Settings = {
-                version: 2,
-                address: hyHost,
-                port: +u.port || 443
-            };
-
-            const hySettings = {
-                version: 2,
-                auth: decodeURIComponent(u.username)
-            };
-            // udpIdleTimeout (2-600s) is only emitted when the link carries it;
-            // otherwise Xray's own default (60) applies.
+            const hy2Settings = { version: 2, address: hyHost, port: +u.port || 443 };
+            const hySettings = { version: 2, auth: decodeURIComponent(u.username) };
             if (p.get('udpIdleTimeout')) {
                 const udpIdleTimeout = parseInt(p.get('udpIdleTimeout'));
                 if (udpIdleTimeout) hySettings.udpIdleTimeout = Math.min(600, Math.max(2, udpIdleTimeout));
             }
 
-            const insecure = p.get('insecure') === '1' || p.get('allowInsecure') === '1';
+            // "allowInsecure" was removed by Xray-core; never emit it into config.json.
             const hyTlsSettings = {
-                allowInsecure: insecure,
-                serverName: p.get('sni') || p.get('peer') || hyHost,
+                serverName: _resolveSni(p.get('sni') || p.get('peer'), '', hyHost),
                 alpn: ['h3']
             };
             const hyAlpn = p.get('alpn');
             if (hyAlpn) hyTlsSettings.alpn = hyAlpn.split(',').map(s => s.trim()).filter(Boolean);
             if (p.get('ech')) hyTlsSettings.echConfigList = p.get('ech');
-            // Certificate pinning: Hysteria2 links call it pinSHA256 (hex, often
-            // colon-separated); the rest of this project uses pcs.
             let hyPin = p.get('pinSHA256') || p.get('pcs') || '';
             if (/^([0-9a-f]{2}:)+[0-9a-f]{2}$/i.test(hyPin)) hyPin = hyPin.replace(/:/g, '').toLowerCase();
             if (hyPin) hyTlsSettings.pinnedPeerCertSha256 = hyPin;
@@ -1817,9 +1746,6 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
             };
 
             const hyFm = {};
-
-            // Brutal congestion control: any bandwidth hint switches QUIC to
-            // brutal with the given up/down rates (k/m/g/t units).
             const bwDown = p.get('down') || p.get('bandwidth') || '';
             const bwUp = p.get('up') || '';
             if (bwDown || bwUp) {
@@ -1829,27 +1755,18 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
             }
 
             const hyUdp = [];
-            // Obfuscation: ?obfs=salamander|gecko&obfs-password=... (also the
-            // camelCase ?obfsPassword= this project's own edit form emits).
-            // "gecko" is salamander plus a random packet-size window, which
-            // Xray expresses as settings.packetSize = "<min>-<max>".
-            // Xray folded the old flat streamSettings.udpmasks into
-            // finalmask.udp, so the mask must live there.
             const obfsType = (p.get('obfs') || '').toLowerCase();
             const obfsPassword = p.get('obfs-password') || p.get('obfsPassword') || '';
             if (obfsPassword && (obfsType === 'salamander' || obfsType === 'gecko' || !obfsType)) {
-                const settings = {};
+                const os = {};
                 if (obfsType === 'gecko') {
                     const minP = parseInt(p.get('minPacketSize')) || 512;
                     const maxP = parseInt(p.get('maxPacketSize')) || 1200;
-                    settings.packetSize = `${Math.min(minP, maxP)}-${Math.max(minP, maxP)}`;
+                    os.packetSize = `${Math.min(minP, maxP)}-${Math.max(minP, maxP)}`;
                 }
-                settings.password = obfsPassword;
-                hyUdp.push({ type: 'salamander', settings });
+                os.password = obfsPassword;
+                hyUdp.push({ type: 'salamander', settings: os });
             }
-
-            // Port hopping (mport=20000-30000) → udphop mask. Both ends hop on
-            // the interval; the interval is a string in Xray's schema.
             if (p.get('mport')) {
                 hyUdp.push({
                     type: 'udphop',
@@ -1864,15 +1781,6 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
             if (Object.keys(hyFm).length) outbound.streamSettings.finalmask = hyFm;
         }
         else if (uri.startsWith('masque://')) {
-            // MASQUE CONNECT-IP (RFC 9484): an IP tunnel over HTTP/3 (QUIC) or
-            // HTTP/2 (TCP). URI shape:
-            // v2rayNG-compatible shape:
-            //   masque://<warp-private-key>@host:port?type=masque&security=tls
-            //            &sni=&alpn=h3&host=&path=&headers=<json>&dns=&pcs=&vcn=
-            //            &publickey=<warp-public-key>&address=&fm=<json>
-            //            &insecure=0&allowInsecure=0#remark
-            // With `publickey` (or legacy `wpk`) present the userinfo is the
-            // WARP device private key; otherwise it is Basic auth user[:pass].
             const fakeHttpUri = uri.replace(/^masque:\/\//i, 'https://');
             const u = new URL(fakeHttpUri);
             const p = new URLSearchParams(u.search);
@@ -1889,8 +1797,6 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
             const wpub = p.get('publickey') || p.get('wpub') || '';
             const wpk = p.get('wpk') || (wpub && u.username ? decodeURIComponent(u.username) : '');
             if (wpk) {
-                // WARP device: user/pass can no longer be set and the tunnel
-                // addresses come from warp.address, not from the server.
                 masqueSettings.warp = {
                     privateKey: wpk,
                     ...(wpub ? { publicKey: wpub } : {}),
@@ -1904,18 +1810,15 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
                 try {
                     const hdr = JSON.parse(p.get('headers'));
                     if (hdr && typeof hdr === 'object' && !Array.isArray(hdr)) masqueSettings.headers = hdr;
-                } catch (e) { /* ignore malformed headers */ }
+                } catch (e) {}
             }
 
-            // TLS is mandatory (REALITY unsupported). HTTP version follows
-            // alpn: h2 without h3 -> HTTP/2, anything else -> HTTP/3.
             const mqTls = {
-                serverName: p.get('sni') || (wpk ? 'consumer-masque.cloudflareclient.com' : (masqueSettings.host || mqHost))
+                serverName: _resolveSni(p.get('sni') || (wpk ? 'consumer-masque.cloudflareclient.com' : ''), masqueSettings.host || '', mqHost)
             };
             if (p.get('alpn')) mqTls.alpn = p.get('alpn').split(',').map(s => s.trim()).filter(Boolean);
             if (p.get('fp')) mqTls.fingerprint = p.get('fp');
             if (p.get('vcn')) mqTls.verifyPeerCertByName = p.get('vcn');
-            // Per-node pin only (there is no global pin).
             if (p.get('pcs')) mqTls.pinnedPeerCertSha256 = p.get('pcs');
 
             outbound = {
@@ -1932,10 +1835,8 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
             };
         }
         else if (uri.startsWith('socks://') || uri.startsWith('socks5://')) {
-            // Fix parser on old Chrome
             const fakeHttpUri = uri.replace(/^(socks5|socks):\/\//i, 'https://');
             const u = new URL(fakeHttpUri);
-            
             outbound = {
                 tag: "proxy",
                 protocol: "socks",
@@ -1957,7 +1858,6 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
         }
         else if (uri.startsWith('http://') || uri.startsWith('https://')) {
             const u = new URL(uri);
-            
             outbound = {
                 tag: "proxy",
                 protocol: "http",
@@ -1984,45 +1884,70 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
             }
         }
     } catch (e) {
-        return JSON.stringify({ error: "Unable to parse URI: " + e.message }, null, 2);
+        return { error: "Unable to parse URI: " + e.message };
     }
 
     if (!outbound) {
-        return JSON.stringify({ error: "Unsupported or malformed URI" }, null, 2);
+        return { error: "Unsupported or malformed URI" };
     }
 
-    // FinalMask — applied after every protocol branch so it works uniformly for
-    // vmess/vless/trojan/ss/hysteria2, and merges with (rather than clobbers)
-    // the salamander layer Hysteria2's obfs param may already have built.
-    // None of the transport obfuscation layers below mean anything for a
-    // freedom outbound, so the built-in no-proxy node skips them all.
     if (outbound.streamSettings && !isDirectOnly) {
         _mergeFinalMask(outbound.streamSettings, _extractFinalMaskFromUri(uri));
     }
 
-    // XDRIVE: mux is mandatory (each mux connection = one XDRIVE session).
-    // Xray-core refuses to start an xdrive client without outbound-level mux.
-    if (outbound.streamSettings && outbound.streamSettings.network === 'xdrive' && !isDirectOnly) {
+    // Fragment lives under streamSettings.finalmask.tcp in Xray-core (sockopt.fragment does not exist).
+    if (!skipAutoFragment && settings.fragment && !isDirectOnly && outbound.streamSettings &&
+        !['hysteria', 'wireguard', 'masque'].includes(outbound.protocol)) {
+        const fSec = outbound.streamSettings.security;
+        if (fSec === 'tls' || fSec === 'reality') {
+            let pkts = settings.fragment_packets || "tlshello";
+            if (fSec === 'reality' && String(pkts).toLowerCase() === 'tlshello') pkts = "1-3";
+            _mergeFinalMask(outbound.streamSettings, {
+                tcp: [{
+                    type: "fragment",
+                    settings: {
+                        packets: pkts,
+                        length: settings.fragment_length || "50-100",
+                        delay: settings.fragment_interval || "10-20"
+                    }
+                }]
+            });
+        }
+    }
+
+    // Mux: disable for protocols/transports that disallow or break under mux; VLESS+flow uses concurrency:-1 + xudp.
+    const muxConc = parseInt(settings.mux_connections, 10) || 8;
+    const netName = outbound.streamSettings && outbound.streamSettings.network;
+    const muxDisallowed = ['shadowsocks', 'socks', 'http', 'trojan', 'wireguard', 'hysteria', 'masque'].includes(outbound.protocol)
+        || netName === 'xhttp' || netName === 'splithttp';
+    if (netName === 'xdrive' && !isDirectOnly) {
         outbound.mux = {
             enabled: true,
-            concurrency: parseInt(settings.mux_connections) || 8,
+            concurrency: muxConc > 0 ? muxConc : 8,
             xudpConcurrency: 8,
             xudpProxyUDP443: "reject"
         };
-    } else if (settings.mux && !isDirectOnly && outbound.protocol !== 'masque') {
+    } else if (settings.mux && !isDirectOnly && !muxDisallowed) {
+        const hasFlow = outbound.protocol === 'vless' && !!(outbound.settings?.vnext?.[0]?.users?.[0]?.flow);
         outbound.mux = {
             enabled: true,
-            concurrency: parseInt(settings.mux_connections) || 8
+            concurrency: hasFlow ? -1 : muxConc,
+            xudpConcurrency: muxConc,
+            xudpProxyUDP443: "reject"
         };
     }
 
-    if (settings.fragment && !isDirectOnly) {
-        outbound.streamSettings.sockopt.fragment = {
-            packets: settings.fragment_packets || "tlshello",
-            length: settings.fragment_length || "50-100",
-            interval: settings.fragment_interval || "10-20"
-        };
+    return { outbound, isDirectOnly };
+}
+
+function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
+    const settings = _defaultGenSettings(optional_settings);
+    const built = buildOutboundFromUri(uri, settings, is_nonroot, false);
+    if (!built || built.error || !built.outbound) {
+        return JSON.stringify({ error: (built && built.error) || "Unsupported or malformed URI" }, null, 2);
     }
+    const outbound = built.outbound;
+    const isDirectOnly = built.isDirectOnly;
 
     const dnsOutboundTag = settings.dnsViaProxy ? "proxy" : "direct";
     // Hijack DNS: client DNS (port 53 from tun-in / socks-test-in) goes to the
@@ -2435,6 +2360,9 @@ function _serializeFinalMaskForUri(ss, opts) {
                 return true;
             });
         }
+        if (k === 'udp' && opts && opts.dropMkcpLegacy) {
+            arr = arr.filter(m => !(m && m.type === 'mkcp-legacy'));
+        }
         if (arr.length) out[k] = arr;
     });
 
@@ -2453,6 +2381,19 @@ function _serializeFinalMaskForUri(ss, opts) {
     });
 
     return Object.keys(out).length ? JSON.stringify(out) : null;
+}
+
+function _extractMkcpLegacy(ss) {
+    const ks = (ss && ss.kcpSettings) || {};
+    let headerType = (ks.header || {}).type || '';
+    let seed = ks.seed || '';
+    const fmUdp = (ss && ss.finalmask && Array.isArray(ss.finalmask.udp)) ? ss.finalmask.udp : [];
+    fmUdp.forEach(m => {
+        if (!m || m.type !== 'mkcp-legacy' || !m.settings) return;
+        if (m.settings.header && !headerType) headerType = m.settings.header;
+        else if (m.settings.value && !m.settings.header && !seed) seed = m.settings.value;
+    });
+    return { headerType: headerType || 'none', seed };
 }
 
 function convert_outbound_to_uri(outbound) {
@@ -2477,7 +2418,7 @@ function convert_outbound_to_uri(outbound) {
             const vnext = outbound.settings.vnext[0];
             const user  = vnext.users[0];
             const tls   = ss.tlsSettings || {};
-            const netSettings = ss[`${net}Settings`] || ss.wsSettings || {};
+            const reality = ss.realitySettings || {};
 
             const obj = {
                 v:    '2',
@@ -2486,20 +2427,28 @@ function convert_outbound_to_uri(outbound) {
                 port: String(vnext.port),
                 id:   user.id,
                 aid:  String(user.alterId || 0),
+                scy:  user.security || 'auto',
                 net,
                 type: 'none',
                 host: '',
                 path: '',
-                tls:  sec === 'tls' ? 'tls' : '',
-                sni:  tls.serverName || '',
+                tls:  sec === 'tls' ? 'tls' : (sec === 'reality' ? 'reality' : ''),
+                sni:  (sec === 'reality' ? reality.serverName : tls.serverName) || '',
+                fp:   (sec === 'reality' ? reality.fingerprint : tls.fingerprint) || '',
                 vcn:  tls.verifyPeerCertByName || '',
                 ech:  tls.echConfigList || '',
                 alpn: tls.alpn ? tls.alpn.join(',') : ''
             };
+            if (sec === 'reality') {
+                if (reality.publicKey) obj.pbk = reality.publicKey;
+                if (reality.shortId) obj.sid = reality.shortId;
+                if (reality.spiderX) obj.spx = reality.spiderX;
+                if (reality.mldsa65Verify) obj.pqv = reality.mldsa65Verify;
+            }
 
             if (net === 'ws') {
                 obj.path = (ss.wsSettings || {}).path || '/';
-                obj.host = (ss.wsSettings || {}).headers?.Host || (ss.wsSettings || {}).host || '';
+                obj.host = (ss.wsSettings || {}).host || (ss.wsSettings || {}).headers?.Host || '';
             } else if (net === 'httpupgrade') {
                 obj.path = (ss.httpupgradeSettings || {}).path || '/';
                 obj.host = (ss.httpupgradeSettings || {}).host || '';
@@ -2517,9 +2466,9 @@ function convert_outbound_to_uri(outbound) {
                 obj.path = gs.serviceName || '';
                 obj.mode = gs.multiMode ? 'multi' : 'gun';
             } else if (net === 'kcp' || net === 'mkcp') {
-                const ks = ss.kcpSettings || {};
-                obj.type = (ks.header || {}).type || 'none';
-                if (ks.seed) obj.seed = ks.seed;
+                const mk = _extractMkcpLegacy(ss);
+                obj.type = mk.headerType;
+                if (mk.seed) obj.seed = mk.seed;
             } else if (net === 'tcp') {
                 const tcpH = (ss.tcpSettings || {}).header || {};
                 obj.type = tcpH.type || 'none';
@@ -2530,7 +2479,7 @@ function convert_outbound_to_uri(outbound) {
                 }
             }
 
-            const fmStr = _serializeFinalMaskForUri(ss);
+            const fmStr = _serializeFinalMaskForUri(ss, { dropMkcpLegacy: net === 'kcp' || net === 'mkcp' });
             if (fmStr) { try { obj.fm = JSON.parse(fmStr); } catch (e) {} }
 
             return 'vmess://' + btoa(JSON.stringify(obj));
@@ -2602,9 +2551,9 @@ function convert_outbound_to_uri(outbound) {
                 if (gs.multiMode) q.mode = 'multi';
                 if (gs.authority) q.authority = gs.authority;
             } else if (net === 'kcp' || net === 'mkcp') {
-                const ks = ss.kcpSettings || {};
-                q.headerType = (ks.header || {}).type || 'none';
-                if (ks.seed) q.seed = ks.seed;
+                const mk = _extractMkcpLegacy(ss);
+                q.headerType = mk.headerType;
+                if (mk.seed) q.seed = mk.seed;
             } else if (net === 'tcp') {
                 const tcpH = (ss.tcpSettings || {}).header || {};
                 if (tcpH.type && tcpH.type !== 'none') {
@@ -2624,7 +2573,7 @@ function convert_outbound_to_uri(outbound) {
                 if (enc && enc !== 'none') q.encryption = enc;
             }
 
-            const fmStr = _serializeFinalMaskForUri(ss);
+            const fmStr = _serializeFinalMaskForUri(ss, { dropMkcpLegacy: net === 'kcp' || net === 'mkcp' });
             if (fmStr) q.fm = fmStr;
 
             const queryStr = buildQuery(q);
@@ -2702,9 +2651,9 @@ function convert_outbound_to_uri(outbound) {
                 if (gs.multiMode) q.mode = 'multi';
                 if (gs.authority) q.authority = gs.authority;
             } else if (net === 'kcp' || net === 'mkcp') {
-                const ks = ss.kcpSettings || {};
-                q.headerType = (ks.header || {}).type || 'none';
-                if (ks.seed) q.seed = ks.seed;
+                const mk = _extractMkcpLegacy(ss);
+                q.headerType = mk.headerType;
+                if (mk.seed) q.seed = mk.seed;
             } else if (net === 'tcp') {
                 const tcpH = (ss.tcpSettings || {}).header || {};
                 if (tcpH.type && tcpH.type !== 'none') {
@@ -2717,7 +2666,7 @@ function convert_outbound_to_uri(outbound) {
                 }
             }
 
-            const fmStr = _serializeFinalMaskForUri(ss);
+            const fmStr = _serializeFinalMaskForUri(ss, { dropMkcpLegacy: net === 'kcp' || net === 'mkcp' });
             if (fmStr) q.fm = fmStr;
 
             const queryStr = buildQuery(q);
@@ -2788,7 +2737,7 @@ function convert_outbound_to_uri(outbound) {
             q.security = 'tls';
             if (tls.serverName) q.sni = tls.serverName;
             if (tls.alpn?.length) q.alpn = tls.alpn.join(',');
-            q.insecure = tls.allowInsecure ? '1' : '0';
+            q.insecure = '0';
             if (tls.echConfigList) q.ech = tls.echConfigList;
             if (tls.pinnedPeerCertSha256) q.pinSHA256 = tls.pinnedPeerCertSha256;
             const bwDown = qp.brutalDown || hy.down;
@@ -2839,8 +2788,7 @@ function convert_outbound_to_uri(outbound) {
             }
             if (tls.serverName) q.sni = tls.serverName;
             q.alpn = tls.alpn?.length ? tls.alpn.join(',') : 'h3';
-            q.insecure = tls.allowInsecure ? '1' : '0';
-            q.allowInsecure = tls.allowInsecure ? '1' : '0';
+            q.insecure = '0';
             if (tls.fingerprint) q.fp = tls.fingerprint;
             if (tls.pinnedPeerCertSha256) q.pcs = tls.pinnedPeerCertSha256;
             if (tls.verifyPeerCertByName) q.vcn = tls.verifyPeerCertByName;
@@ -2888,4 +2836,262 @@ function convert_outbound_to_uri(outbound) {
     } catch (e) {
         return 'Error: ' + e.message;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-format subscription & import extractor (C6):
+//   - URI lists & whole-blob / per-line Base64 (std & URL-safe)
+//   - Marzban / v2rayNG JSON arrays of full Xray configs or outbounds
+//   - SIP008 Shadowsocks JSON ({ servers: [...] })
+//   - sing-box JSON ({ outbounds: [...] })
+//   - WireGuard .conf ([Interface] / [Peer])
+// ---------------------------------------------------------------------------
+function _attachUriRemark(uri, remark) {
+    if (!uri || uri.startsWith('Error:')) return null;
+    const r = String(remark || '').trim();
+    if (!r) return uri;
+    const hi = uri.indexOf('#');
+    const base = hi >= 0 ? uri.slice(0, hi) : uri;
+    return `${base}#${encodeURIComponent(r)}`;
+}
+
+function _singboxOutboundToUri(ob) {
+    if (!ob || typeof ob !== 'object') return null;
+    const type = String(ob.type || '').toLowerCase();
+    const tag = ob.tag || '';
+    const pct = s => encodeURIComponent(String(s));
+    const buildQ = (obj) => Object.entries(obj)
+        .filter(([, v]) => v !== null && v !== undefined && v !== '')
+        .map(([k, v]) => `${k}=${pct(v)}`)
+        .join('&');
+    const host = ob.server ? bracketIPv6(ob.server) : '';
+    const port = ob.server_port || 443;
+    const tls = ob.tls || {};
+    const tr = ob.transport || {};
+
+    const applyTlsTr = (q) => {
+        if (tr.type) {
+            q.type = tr.type;
+            if (tr.path) q.path = tr.path;
+            if (tr.host) q.host = Array.isArray(tr.host) ? tr.host.join(',') : tr.host;
+            else if (tr.headers && (tr.headers.Host || tr.headers.host)) {
+                const h = tr.headers.Host || tr.headers.host;
+                q.host = Array.isArray(h) ? h.join(',') : h;
+            }
+            if (tr.service_name) q.serviceName = tr.service_name;
+        }
+        if (tls.enabled) {
+            if (tls.reality && tls.reality.enabled) {
+                q.security = 'reality';
+                if (tls.reality.public_key) q.pbk = tls.reality.public_key;
+                if (tls.reality.short_id) q.sid = tls.reality.short_id;
+            } else {
+                q.security = 'tls';
+            }
+            if (tls.server_name) q.sni = tls.server_name;
+            if (tls.alpn && tls.alpn.length) q.alpn = tls.alpn.join(',');
+            if (tls.utls && tls.utls.fingerprint) q.fp = tls.utls.fingerprint;
+        }
+    };
+
+    if (type === 'vless' || type === 'trojan') {
+        if (!host) return null;
+        const user = type === 'vless' ? (ob.uuid || '') : (ob.password || '');
+        const q = { type: 'tcp', security: 'none' };
+        if (type === 'vless' && ob.flow) q.flow = ob.flow;
+        applyTlsTr(q);
+        return `${type}://${pct(user)}@${host}:${port}?${buildQ(q)}#${pct(tag || type.toUpperCase())}`;
+    }
+    if (type === 'vmess') {
+        if (!host) return null;
+        const obj = {
+            v: '2', ps: tag || 'VMess', add: ob.server, port: String(port),
+            id: ob.uuid || '', aid: String(ob.alter_id || 0), scy: ob.security || 'auto',
+            net: tr.type || 'tcp', type: 'none', host: '', path: tr.path || '',
+            tls: tls.enabled ? 'tls' : '', sni: tls.server_name || '',
+            fp: (tls.utls && tls.utls.fingerprint) || '',
+            alpn: (tls.alpn && tls.alpn.join(',')) || ''
+        };
+        if (tr.host) obj.host = Array.isArray(tr.host) ? tr.host.join(',') : tr.host;
+        else if (tr.headers && (tr.headers.Host || tr.headers.host)) obj.host = tr.headers.Host || tr.headers.host;
+        return 'vmess://' + utoa(JSON.stringify(obj));
+    }
+    if (type === 'shadowsocks') {
+        if (!host || !ob.method) return null;
+        const ui = utoa(`${ob.method}:${ob.password || ''}`);
+        const q = {};
+        if (tr.type) applyTlsTr(q);
+        const qs = buildQ(q);
+        return `ss://${ui}@${host}:${port}${qs ? '?' + qs : ''}#${pct(tag || 'SS')}`;
+    }
+    if (type === 'hysteria2') {
+        if (!host) return null;
+        const q = { security: 'tls' };
+        if (tls.server_name) q.sni = tls.server_name;
+        if (tls.alpn && tls.alpn.length) q.alpn = tls.alpn.join(',');
+        if (ob.obfs && ob.obfs.type) {
+            q.obfs = ob.obfs.type;
+            if (ob.obfs.password) q['obfs-password'] = ob.obfs.password;
+        }
+        return `hy2://${pct(ob.password || '')}@${host}:${port}?${buildQ(q)}#${pct(tag || 'Hysteria2')}`;
+    }
+    if (type === 'wireguard') {
+        const ep = ob.server ? `${bracketIPv6(ob.server)}:${ob.server_port || 51820}` : '';
+        if (!ep || !ob.private_key) return null;
+        const q = {};
+        if (ob.peer_public_key) q.publickey = ob.peer_public_key;
+        if (ob.pre_shared_key) q.presharedkey = ob.pre_shared_key;
+        if (Array.isArray(ob.local_address) && ob.local_address.length) q.address = ob.local_address.join(',');
+        if (ob.mtu) q.mtu = ob.mtu;
+        if (Array.isArray(ob.reserved) && ob.reserved.length) q.reserved = ob.reserved.join(',');
+        return `wireguard://${pct(ob.private_key)}@${ep}/?${buildQ(q)}#${pct(tag || 'WireGuard')}`;
+    }
+    if (type === 'socks' || type === 'http') {
+        if (!host) return null;
+        const auth = ob.username ? `${pct(ob.username)}:${pct(ob.password || '')}@` : '';
+        const scheme = (type === 'http' && tls.enabled) ? 'https' : type;
+        return `${scheme}://${auth}${host}:${port}#${pct(tag || type.toUpperCase())}`;
+    }
+    return null;
+}
+
+function _wgConfToUris(text) {
+    const uris = [];
+    const iface = {};
+    const peers = [];
+    let cur = null;
+    String(text || '').split(/\r?\n/).forEach(raw => {
+        const line = raw.replace(/[;#].*$/, '').trim();
+        if (!line) return;
+        const sec = /^\[([^\]]+)\]$/.exec(line);
+        if (sec) {
+            const name = sec[1].trim().toLowerCase();
+            if (name === 'interface') cur = iface;
+            else if (name === 'peer') { cur = {}; peers.push(cur); }
+            else cur = null;
+            return;
+        }
+        const eq = line.indexOf('=');
+        if (eq > 0 && cur) {
+            cur[line.slice(0, eq).trim().toLowerCase()] = line.slice(eq + 1).trim();
+        }
+    });
+    if (!iface.privatekey || !peers.length) return uris;
+    peers.forEach((peer, idx) => {
+        if (!peer.endpoint || !peer.publickey) return;
+        const ep = peer.endpoint.trim();
+        const lc = ep.lastIndexOf(':');
+        if (lc <= 0) return;
+        const h = bracketIPv6(unwrapIPv6(ep.slice(0, lc).trim()));
+        const port = ep.slice(lc + 1).trim();
+        const sk = iface.privatekey.replace(/\+/g, '%2B').replace(/\//g, '%2F').replace(/=/g, '%3D');
+        const parts = [`publickey=${peer.publickey.replace(/\+/g, '%2B').replace(/\//g, '%2F').replace(/=/g, '%3D')}`];
+        if (peer.presharedkey) parts.push(`presharedkey=${encodeURIComponent(peer.presharedkey)}`);
+        if (iface.address) parts.push(`address=${encodeURIComponent(iface.address.replace(/\s+/g, ''))}`);
+        if (iface.mtu) parts.push(`mtu=${encodeURIComponent(iface.mtu)}`);
+        if (iface.dns) parts.push(`dns=${encodeURIComponent(iface.dns.replace(/\s+/g, ''))}`);
+        if (peer.reserved) parts.push(`reserved=${encodeURIComponent(peer.reserved.replace(/\s+/g, ''))}`);
+        const label = peers.length > 1 ? `WireGuard ${idx + 1}` : 'WireGuard';
+        uris.push(`wireguard://${sk}@${h}:${port}/?${parts.join('&')}#${encodeURIComponent(label)}`);
+    });
+    return uris;
+}
+
+function extractUrisFromSubscription(text, depth = 0) {
+    if (depth > 2) return [];
+    const trimmed = String(text || '').replace(/^\uFEFF/, '').trim();
+    if (!trimmed) return [];
+
+    // 1. JSON formats (Marzban/v2rayNG full-config array, SIP008, sing-box, Xray outbounds)
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+        try {
+            const j = JSON.parse(trimmed);
+            const uris = [];
+            const skipProto = new Set(['freedom', 'blackhole', 'dns', 'loopback', 'direct', 'block']);
+            const pushXrayConfigObj = (obj) => {
+                if (!obj || typeof obj !== 'object') return;
+                if (obj.protocol && obj.settings) {
+                    if (!skipProto.has(String(obj.protocol).toLowerCase())) {
+                        const u = _attachUriRemark(convert_outbound_to_uri(obj), obj.remarks || obj.ps || (obj.tag !== 'proxy' ? obj.tag : ''));
+                        if (u) uris.push(u);
+                    }
+                    return;
+                }
+                if (Array.isArray(obj.outbounds)) {
+                    const ob = obj.outbounds.find(o => o && o.protocol && !skipProto.has(String(o.protocol).toLowerCase()));
+                    if (ob) {
+                        const u = _attachUriRemark(convert_outbound_to_uri(ob), obj.remarks || obj.ps || (ob.tag !== 'proxy' ? ob.tag : ''));
+                        if (u) uris.push(u);
+                    }
+                }
+            };
+            if (Array.isArray(j)) {
+                j.forEach(pushXrayConfigObj);
+                if (uris.length) return uris;
+            } else if (j && typeof j === 'object') {
+                if (Array.isArray(j.servers)) {
+                    j.servers.forEach(s => {
+                        if (!s || !s.server || !s.server_port || !s.method || s.password == null) return;
+                        const ui = utoa(`${s.method}:${s.password}`);
+                        let pq = '';
+                        if (s.plugin) {
+                            const ps = s.plugin + (s.plugin_opts ? ';' + s.plugin_opts : '');
+                            pq = `?plugin=${encodeURIComponent(ps)}`;
+                        }
+                        uris.push(`ss://${ui}@${bracketIPv6(s.server)}:${s.server_port}${pq}#${encodeURIComponent(s.remarks || 'SS')}`);
+                    });
+                    if (uris.length) return uris;
+                }
+                if (Array.isArray(j.outbounds)) {
+                    j.outbounds.forEach(ob => {
+                        if (!ob || typeof ob !== 'object') return;
+                        if (ob.type) {
+                            const u = _singboxOutboundToUri(ob);
+                            if (u) uris.push(u);
+                        } else if (ob.protocol && ob.settings && !skipProto.has(String(ob.protocol).toLowerCase())) {
+                            const u = _attachUriRemark(convert_outbound_to_uri(ob), ob.remarks || ob.ps || (ob.tag !== 'proxy' ? ob.tag : ''));
+                            if (u) uris.push(u);
+                        }
+                    });
+                    if (uris.length) return uris;
+                }
+                pushXrayConfigObj(j);
+                if (uris.length) return uris;
+            }
+        } catch (e) { /* fall through to text / base64 parsing */ }
+    }
+
+    // 2. WireGuard .conf INI
+    if (/^\s*\[Interface\]/im.test(trimmed) && /^\s*\[Peer\]/im.test(trimmed)) {
+        const wg = _wgConfToUris(trimmed);
+        if (wg.length) return wg;
+    }
+
+    // 3. Whole-blob Base64 (standard or URL-safe)
+    const compact = trimmed.replace(/[\s\r\n]+/g, '');
+    if (!trimmed.includes('://') && /^[A-Za-z0-9+/=_-]+$/.test(compact)) {
+        const dec = tryDecodeBase64(compact);
+        if (dec && (dec.includes('://') || /^\s*[\[{]/.test(dec) || /^\s*\[Interface\]/im.test(dec))) {
+            return extractUrisFromSubscription(dec, depth + 1);
+        }
+    }
+
+    // 4. Line-by-line URIs, per-line Base64 (std or URL-safe), or one-line JSON
+    let out = [];
+    trimmed.split(/\r?\n/).forEach(line => {
+        const t = line.trim();
+        if (!t) return;
+        if (t.startsWith('{') && t.endsWith('}')) {
+            try {
+                const u = convert_outbound_to_uri(JSON.parse(t));
+                if (u && !u.startsWith('Error:')) out.push(u);
+            } catch (e) {}
+        } else if (!t.includes('://') && /^[A-Za-z0-9+/=_-]+$/.test(t)) {
+            const dec = tryDecodeBase64(t);
+            if (dec) out = out.concat(extractUrisFromSubscription(dec, depth + 1));
+        } else if (/^(vmess|vless|trojan|ss|shadowsocks|wireguard|wg|hysteria2|hy2|masque|socks|socks5|http|https):\/\//i.test(t)) {
+            out.push(t);
+        }
+    });
+    return out;
 }

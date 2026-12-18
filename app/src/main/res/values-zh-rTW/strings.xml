@@ -33,6 +33,8 @@
     <string name="vpn_channel">代理狀態</string>
     <string name="notif_title_on">代理已啟用</string>
     <string name="notif_title_paused">代理已暫停</string>
+    <string name="notif_title_crashed">代理異常停止</string>
+    <string name="notif_text_crashed">Xray 連續崩潰，已清除路由規則。</string>
     <string name="notif_node">節點：%1$s</string>
     <string name="notif_stop">關閉代理</string>
     <string name="vpn_notif_text">Xray 正在執行（VpnService）</string>

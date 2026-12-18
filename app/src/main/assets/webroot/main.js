@@ -1,34 +1,37 @@
-function applyI18n() {
+function applyI18n(root) {
+    const scope = (root && typeof root.querySelectorAll === 'function') ? root : document;
     const dict = i18n[currentLang] || i18n.en;
-    document.querySelectorAll('[data-i18n]').forEach(el => {
+    scope.querySelectorAll('[data-i18n]').forEach(el => {
         const key = el.getAttribute('data-i18n');
         if (dict[key]) {
             el.innerHTML = dict[key];
         }
     });
-    document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
+    scope.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
         const key = el.getAttribute('data-i18n-placeholder');
         if (dict[key]) {
             el.setAttribute('placeholder', dict[key]);
         }
     });
-    document.querySelectorAll('[data-i18n-aria]').forEach(el => {
+    scope.querySelectorAll('[data-i18n-aria]').forEach(el => {
         const key = el.getAttribute('data-i18n-aria');
         if (dict[key]) {
             el.setAttribute('aria-label', dict[key]);
         }
     });
-    document.querySelectorAll('[data-i18n-title]').forEach(el => {
+    scope.querySelectorAll('[data-i18n-title]').forEach(el => {
         const key = el.getAttribute('data-i18n-title');
         if (dict[key]) {
             el.setAttribute('title', dict[key]);
             el.setAttribute('aria-label', dict[key]);
         }
     });
-    const select = document.getElementById('lang-select');
-    // "auto" stays selected while no language has been chosen explicitly.
-    if (select) select.value = advSettings.lang ? currentLang : 'auto';
-    document.documentElement.lang = ({ 'zh': 'zh-CN', 'zh-tw': 'zh-TW' })[currentLang] || currentLang;
+    if (scope === document) {
+        const select = document.getElementById('lang-select');
+        // "auto" stays selected while no language has been chosen explicitly.
+        if (select) select.value = advSettings.lang ? currentLang : 'auto';
+        document.documentElement.lang = ({ 'zh': 'zh-CN', 'zh-tw': 'zh-TW' })[currentLang] || currentLang;
+    }
 }
 
 // Maps the system / WebView locale list (navigator.languages, most preferred
@@ -61,7 +64,7 @@ function resolveLanguage() {
 function t(key, variables = {}) {
     let text = (i18n[currentLang] && i18n[currentLang][key]) || i18n['en'][key] || key;
     Object.keys(variables).forEach(v => {
-        text = text.replace(new RegExp(`{${v}}`, 'g'), variables[v]);
+        text = text.split(`{${v}}`).join(String(variables[v]));
     });
     return text;
 }
@@ -279,6 +282,15 @@ function saveProfiles() {
     writeFileB64(PROFILES_FILE, utoa(JSON.stringify(profiles)));
     syncAutocheckList();
     syncProviderNodesToNative();
+}
+
+let _saveProfilesTimer = null;
+function _scheduleSaveProfiles() {
+    if (_saveProfilesTimer) clearTimeout(_saveProfilesTimer);
+    _saveProfilesTimer = setTimeout(() => {
+        _saveProfilesTimer = null;
+        saveProfiles();
+    }, 600);
 }
 
 // Keeps the native "saved nodes" list of every provider site current, so the home-screen shortcut
@@ -898,56 +910,71 @@ function toggleProMode(checkbox) {
 // order, then binds the settings form. This used to be two functions, the
 // second monkey-patching the first at parse time; it only worked because of
 // statement ordering relative to the DOMContentLoaded listener.
-function loadState(callback) {
-    execShell(`cat '${PROFILES_FILE}' 2>/dev/null || echo '{}'`, (profilesRaw) => {
-        try {
-            const parsed = JSON.parse(decodeBase64(profilesRaw));
-            // MIGRATION PATCH: older builds stored a bare array per category.
-            profiles = {};
-            Object.keys(parsed).forEach(cat => {
-                if (Array.isArray(parsed[cat])) {
-                    profiles[cat] = { url: cat === "Manual" ? null : cat, nodes: parsed[cat] };
-                } else {
-                    profiles[cat] = parsed[cat];
-                }
-            });
-        } catch (e) {
-            console.warn("[loadState] profiles parse error, reset to {}");
-            profiles = {};
-        }
-
-        execShell(`cat '${ACTIVE_FILE}' 2>/dev/null || echo ''`, (activeRaw) => {
-            activeConfig = activeRaw.trim() || null;
-
-            execShell(`cat '${SETTINGS_FILE}' 2>/dev/null || echo ''`, (settingsRaw) => {
-                if (settingsRaw.trim()) {
-                    try {
-                        advSettings = JSON.parse(decodeBase64(settingsRaw.trim()));
-                    } catch (e) {
-                        console.warn("[loadState] settings corrupt, falling back to defaults.");
-                    }
-                }
-                // config.v3.json missing but an older config.v2.json exists: carry it over without its fwmark 255
-                const cfgCmd = `if [ -s '${CONFIG_JSON}' ]; then echo V4; cat '${CONFIG_JSON}'; else echo V2; cat '${LEGACY_CONFIG_JSON}' 2>/dev/null; fi`;
-                execShell(cfgCmd, (configOut) => {
-                    const nl = (configOut || '').indexOf('\n');
-                    const legacy = (configOut || '').slice(0, nl < 0 ? undefined : nl).trim() === 'V2';
-                    customConfigText = (nl < 0 ? '' : configOut.slice(nl + 1)).trim();
-                    if (legacy && customConfigText) {
-                        customConfigText = _dropMark255Text(customConfigText);
-                        writeFileB64(CONFIG_JSON, customConfigText, () => {});
-                    }
-                    execShell(`cat '${HOSTS_FILE}' 2>/dev/null || echo ''`, (hostsRaw) => {
-                        initHostsFileIfNeeded(hostsRaw || '', (finalText) => {
-                            hostsFileText = finalText;
-                            syncProviderNodesToNative();
-                            bindSettingsToFormView();
-                            if (callback) callback();
-                        });
-                    });
-                });
-            });
+function _finishLoadState(profilesRaw, activeRaw, settingsRaw, configOut, hostsRaw, callback) {
+    try {
+        const parsed = JSON.parse(decodeBase64(profilesRaw || 'e30='));
+        // MIGRATION PATCH: older builds stored a bare array per category.
+        profiles = {};
+        Object.keys(parsed).forEach(cat => {
+            if (Array.isArray(parsed[cat])) {
+                profiles[cat] = { url: cat === "Manual" ? null : cat, nodes: parsed[cat] };
+            } else {
+                profiles[cat] = parsed[cat];
+            }
         });
+    } catch (e) {
+        console.warn("[loadState] profiles parse error, reset to {}");
+        profiles = {};
+    }
+
+    activeConfig = (activeRaw || '').trim() || null;
+
+    if ((settingsRaw || '').trim()) {
+        try {
+            advSettings = JSON.parse(decodeBase64(settingsRaw.trim()));
+        } catch (e) {
+            console.warn("[loadState] settings corrupt, falling back to defaults.");
+        }
+    }
+
+    const nl = (configOut || '').indexOf('\n');
+    const legacy = (configOut || '').slice(0, nl < 0 ? undefined : nl).trim() === 'V2';
+    customConfigText = (nl < 0 ? (window.MV_REMOTE ? (configOut || '') : '') : configOut.slice(nl + 1)).trim();
+    if (legacy && customConfigText) {
+        customConfigText = _dropMark255Text(customConfigText);
+        writeFileB64(CONFIG_JSON, customConfigText, () => {});
+    }
+
+    initHostsFileIfNeeded(hostsRaw || '', (finalText) => {
+        hostsFileText = finalText;
+        syncProviderNodesToNative();
+        bindSettingsToFormView();
+        if (callback) callback();
+    });
+}
+
+function loadState(callback) {
+    if (window.MV_REMOTE) {
+        Promise.all([
+            execShellAsync(`cat ${shQuote(PROFILES_FILE)} 2>/dev/null || echo '{}'`),
+            execShellAsync(`cat ${shQuote(ACTIVE_FILE)} 2>/dev/null || echo ''`),
+            execShellAsync(`cat ${shQuote(SETTINGS_FILE)} 2>/dev/null || echo ''`),
+            execShellAsync(`cat ${shQuote(CONFIG_JSON)} 2>/dev/null || echo ''`),
+            execShellAsync(`cat ${shQuote(HOSTS_FILE)} 2>/dev/null || echo ''`)
+        ]).then(([pRaw, aRaw, sRaw, cRaw, hRaw]) => {
+            _finishLoadState(pRaw, aRaw, sRaw, cRaw ? 'V4\n' + cRaw : '', hRaw, callback);
+        });
+        return;
+    }
+    const SEP = '___MV_LOAD_9e2b___';
+    const cmd = `cat ${shQuote(PROFILES_FILE)} 2>/dev/null || echo '{}'; ` +
+        `echo ${shQuote(SEP)}; cat ${shQuote(ACTIVE_FILE)} 2>/dev/null || echo ''; ` +
+        `echo ${shQuote(SEP)}; cat ${shQuote(SETTINGS_FILE)} 2>/dev/null || echo ''; ` +
+        `echo ${shQuote(SEP)}; if [ -s ${shQuote(CONFIG_JSON)} ]; then echo V4; cat ${shQuote(CONFIG_JSON)}; else echo V2; cat ${shQuote(LEGACY_CONFIG_JSON)} 2>/dev/null; fi; ` +
+        `echo ${shQuote(SEP)}; cat ${shQuote(HOSTS_FILE)} 2>/dev/null || echo ''`;
+    execShell(cmd, (out) => {
+        const parts = String(out || '').split(SEP);
+        _finishLoadState(parts[0], parts[1], parts[2], parts[3], parts[4], callback);
     });
 }
 
@@ -1350,41 +1377,7 @@ async function toggleService(action) {
     });
 }
 
-const extractUrisFromText = (text) => {
-    let uris = [];
-    const rawLines = text.split(/\r?\n/);
-
-    rawLines.forEach(line => {
-        let trimmedLine = line.trim();
-        if (!trimmedLine) return;
-
-        if (trimmedLine.startsWith('{') && trimmedLine.endsWith('}')) {
-            // It must be one line
-            try {
-                const parsedObj = JSON.parse(trimmedLine);
-                uris.push(convert_outbound_to_uri(parsedObj));
-            } catch (e) {
-                console.warn("Cannot parse JSON:", trimmedLine);
-                console.warn(e);
-            };
-        } else if (!trimmedLine.includes('://') && /^[A-Za-z0-9+/=]+$/.test(trimmedLine)) {
-            try {
-                const decoded = decodeBase64(trimmedLine);
-                if (decoded) {
-                    uris = uris.concat(extractUrisFromText(decoded));
-                }
-            } catch (e) {
-                console.warn("Line looks like Base64 but failed to decode safely:", trimmedLine);
-            }
-        } else if (trimmedLine.includes('://')) {
-            // Accept known proxy protocol schemes
-            if (/^(vmess|vless|trojan|ss|shadowsocks|wireguard|wg|hysteria2|hy2|masque|socks|socks5|http):\/\//i.test(trimmedLine)) {
-                uris.push(trimmedLine);
-            }
-        }
-    });
-    return uris;
-};
+const extractUrisFromText = (text) => extractUrisFromSubscription(text);
  
 function processImport() {
     const input = document.getElementById('import-input').value.trim();
@@ -1457,22 +1450,11 @@ async function fetchSubscription(category, url, isReload = false) {
             return showToast(t('toast_fetch_failed') + (why ? ' — ' + why : ''), "error");
         }
 
-        // A subscription body is either a plain URI list or one big base64
-        // blob wrapping that list.
-        let parsedContent = res.trim();
-        const cleanRes = parsedContent.replace(/[\s\r\n]+/g, '');
-        if (/^[A-Za-z0-9+/=_-]+$/.test(cleanRes)) {
-            const decodedAll = tryDecodeBase64(cleanRes);
-            if (decodedAll && decodedAll.includes('://')) {
-                parsedContent = decodedAll;
-            }
-        }
-
         // Drop the loading row first; parseAndAppendNodes renders the result
         // (or, when nothing usable came back, the placeholder just disappears).
         _endSubFetch(category, false);
         categoryExpandedState[category] = true;   // show the full node list
-        if (!parseAndAppendNodes(category, extractUrisFromText(parsedContent), url, isReload)) {
+        if (!parseAndAppendNodes(category, extractUrisFromText(res.trim()), url, isReload)) {
             categoryExpandedState[category] = false;
             renderProfiles();
         }
@@ -1714,17 +1696,17 @@ function parseProxyUri(uri) {
                 if (atIdx !== -1) {
                     const userPart = remaining.substring(0, atIdx);
                     const hostPart = remaining.substring(atIdx + 1);
-                    // Try base64 decode userPart
-                    let decoded = null;
-                    try { decoded = decodeBase64(userPart); } catch(e) {}
-                    if (decoded && decoded.includes(':')) {
+                    let unescapedUserPart = userPart;
+                    try { unescapedUserPart = decodeURIComponent(userPart); } catch(e) {}
+                    const decoded = tryDecodeBase64(unescapedUserPart);
+                    if (decoded && decoded.includes(':') && /^[A-Za-z0-9_+-]+$/.test(decoded.substring(0, decoded.indexOf(':')))) {
                         const ci = decoded.indexOf(':');
                         method = decoded.substring(0, ci);
                         password = decoded.substring(ci + 1);
-                    } else if (userPart.includes(':')) {
-                        const ci = userPart.indexOf(':');
-                        method = decodeURIComponent(userPart.substring(0, ci));
-                        password = decodeURIComponent(userPart.substring(ci + 1));
+                    } else if (unescapedUserPart.includes(':')) {
+                        const ci = unescapedUserPart.indexOf(':');
+                        method = unescapedUserPart.substring(0, ci);
+                        password = unescapedUserPart.substring(ci + 1);
                     }
                     const lastColon = hostPart.lastIndexOf(':');
                     address = unwrapIPv6(hostPart.substring(0, lastColon));
@@ -2111,14 +2093,136 @@ function _mkCategoryLoadingRow() {
     return row;
 }
 
+let _nodeSearchQuery = '';
+let _nodeSearchTimer = null;
+let _sharedNodeDropdown = null;
+let _sharedNodeMenuOwner = null; // { btn, category, nodeId, itemEl }
+
+function onNodeSearchInput(val) {
+    if (_nodeSearchTimer) clearTimeout(_nodeSearchTimer);
+    _nodeSearchTimer = setTimeout(() => {
+        _nodeSearchQuery = String(val || '').trim().toLowerCase();
+        renderProfiles();
+    }, 250);
+}
+
+function _nodeMatchesSearch(node, q) {
+    if (!q) return true;
+    const name = String(node.name || '').toLowerCase();
+    const addr = String(node.address || '').toLowerCase();
+    const proto = String(node.protocol || '').toLowerCase();
+    return name.includes(q) || addr.includes(q) || proto.includes(q);
+}
+
+function _detachSharedNodeMenu() {
+    if (_sharedNodeDropdown && _sharedNodeDropdown.parentElement) {
+        _sharedNodeDropdown.classList.remove('show');
+    }
+    if (_sharedNodeMenuOwner && _sharedNodeMenuOwner.itemEl) {
+        _sharedNodeMenuOwner.itemEl.classList.remove('menu-open');
+    }
+    _sharedNodeMenuOwner = null;
+}
+
+function _ensureSharedNodeMenu() {
+    if (_sharedNodeDropdown) return _sharedNodeDropdown;
+    const d = document.createElement('div');
+    d.id = 'shared-node-dropdown';
+    d.className = 'node-dropdown-menu';
+    _sharedNodeDropdown = d;
+    return d;
+}
+
+function _buildNodeRow(category, node) {
+    const isSelected = activeConfig === `${category}:${node.id}`;
+    const isChain = node.protocol === 'chain';
+    const item = document.createElement('div');
+    item.className = `config-item${isSelected ? ' selected' : ''}`;
+
+    const isGroup = _isGroupNode(node);
+    let metaLine;
+    if (isGroup) {
+        const g = _findPolicyGroup(node.id);
+        metaLine = g ? _policyGroupMeta(g) : '';
+    } else if (isChain) {
+        const chainHops = parseChainHops(node.rawUri);
+        metaLine = chainHops.length
+            ? `⛓ CHAIN: ${chainHops.map(hop => hop.split('://')[0].toUpperCase()).join(' → ')}`
+            : '⛓ CHAIN';
+    } else {
+        metaLine = `${(node.protocol || '').toUpperCase()} | ${bracketIPv6(node.address)}:${node.port}`;
+    }
+
+    const info = document.createElement('div');
+    info.className = 'config-info';
+    info.style.cssText = "flex: 1; display: flex; flex-direction: column;";
+    const nameEl = document.createElement('div');
+    nameEl.className = 'config-name';
+    nameEl.textContent = node.name;
+    const metaEl = document.createElement('div');
+    metaEl.className = 'config-meta';
+    metaEl.textContent = metaLine;
+    info.appendChild(nameEl);
+    info.appendChild(metaEl);
+    info.addEventListener('click', () => selectNode(category, node.id));
+    if (!isGroup) {
+        const flagImg = _mkFlagImg(node);
+        flagImg.addEventListener('click', () => selectNode(category, node.id));
+        item.appendChild(flagImg);
+    }
+    item.appendChild(info);
+
+    const actions = document.createElement('div');
+    actions.className = 'node-actions-container';
+    if (isSelected) {
+        const pin = document.createElement('span');
+        pin.textContent = '📌';
+        actions.appendChild(pin);
+    }
+
+    const nodeMenuWrap = document.createElement('div');
+    nodeMenuWrap.className = 'node-menu-container';
+    nodeMenuWrap.style.cssText = "display: flex; align-items: center; justify-content: flex-end; gap: 8px; position: relative;";
+
+    const pingSpan = document.createElement('span');
+    pingSpan.id = `ping-${category}-${node.id}`;
+    pingSpan.className = 'ping-info';
+    pingSpan.style.cssText = "text-align: right; white-space: nowrap;";
+    _restorePingResult(pingSpan, category, node.id, node);
+    if (!isGroup) nodeMenuWrap.appendChild(pingSpan);
+
+    const nodeKebab = _mkButton("⋮", 'btn-menu-trigger', function (e) { toggleNodeMenu(e, this, category, node.id); });
+    nodeKebab.style.flexShrink = '0';
+    nodeMenuWrap.appendChild(nodeKebab);
+
+    actions.appendChild(nodeMenuWrap);
+    item.appendChild(actions);
+    return item;
+}
+
+function _renderCategoryNodes(listNode, category, q) {
+    listNode.textContent = '';
+    const nodes = (profiles[category]?.nodes || []).filter(n => _nodeMatchesSearch(n, q));
+    const frag = document.createDocumentFragment();
+    nodes.forEach(node => frag.appendChild(_buildNodeRow(category, node)));
+    listNode.appendChild(frag);
+    listNode.dataset.rendered = '1';
+}
+
 function renderProfiles() {
     _migrateLegacyPolicyGroups();
+    _detachSharedNodeMenu();
     const container = document.getElementById('profiles-container');
     container.innerHTML = "";
     container.appendChild(_mkDirectNodeItem());
-    const categories = Object.keys(profiles).filter(c => profiles[c]?.nodes?.length > 0 || profiles[c]?.custom || _subFetching.has(c));
-    // A brand-new subscription has no entry in `profiles` until its nodes arrive.
-    _subFetching.forEach(c => { if (!categories.includes(c)) categories.push(c); });
+    const q = _nodeSearchQuery;
+    const categories = Object.keys(profiles).filter(c => {
+        const p = profiles[c];
+        if (!p?.nodes?.length && !p?.custom && !_subFetching.has(c)) return false;
+        if (q && !(p?.nodes || []).some(n => _nodeMatchesSearch(n, q))) return false;
+        return true;
+    });
+    _subFetching.forEach(c => { if (!q && !categories.includes(c)) categories.push(c); });
     if (categories.length === 0) {
         const p = document.createElement('p');
         p.style.cssText = "color: var(--text-muted); font-size:14px; text-align:center; padding: 24px 0;";
@@ -2133,7 +2237,7 @@ function renderProfiles() {
         const catData = profiles[category] || { nodes: [] };
         const fetching = _subFetching.has(category);
         const hasUrl = !!catData.url;
-        const isExpanded = categoryExpandedState[category] || false;
+        const isExpanded = q ? true : (categoryExpandedState[category] || false);
 
         const header = document.createElement('div');
         header.className = 'category-header';
@@ -2141,9 +2245,8 @@ function renderProfiles() {
 
         const title = document.createElement('strong');
         title.textContent = `${category} (${catData.nodes.length})`;
-        title.title = title.textContent; // full name on long-press/hover when truncated
+        title.title = title.textContent;
         if (catData.website) {
-            // Provider category: site icon + name, with the site's <title> underneath.
             const left = document.createElement('div');
             left.style.cssText = 'display:flex; align-items:center; gap:10px; min-width:0;';
             if (catData.icon && /^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/i.test(catData.icon)) {
@@ -2203,10 +2306,8 @@ function renderProfiles() {
         if (catData.website) {
             dropdown.appendChild(_mkButton(t('menu_open_provider'), '',
                 () => { openProviderSite(category); closeAllMenus(); }));
-        if (catData.website) {
             dropdown.appendChild(_mkButton(t('menu_pin_provider'), '',
                 () => { pinProviderShortcut(category); closeAllMenus(); }));
-        }
         }
         if (hasUrl) {
             dropdown.appendChild(_mkButton(t('menu_reload'), '',
@@ -2222,6 +2323,10 @@ function renderProfiles() {
             (e) => runCategoryTest(e, category, 'http')));
         dropdown.appendChild(_mkButton(t('menu_check_ip'), 'btn-ping-category',
             (e) => runCategoryTest(e, category, 'ip')));
+        dropdown.appendChild(_mkButton(t('menu_sort_delay'), '',
+            () => { sortCategoryByDelay(category); closeAllMenus(); }));
+        dropdown.appendChild(_mkButton(t('menu_remove_failed'), 'btn-delete-item',
+            () => { removeFailedNodes(category); closeAllMenus(); }));
         dropdown.appendChild(_mkButton(t('menu_get_flag'), 'btn-ping-category',
             (e) => runCategoryFlags(e, category)));
         dropdown.appendChild(_mkButton(t('menu_delete'), 'btn-delete-item',
@@ -2236,118 +2341,26 @@ function renderProfiles() {
         const listNode = document.createElement('div');
         listNode.className = 'nodes-list';
         listNode.style.display = isExpanded ? "block" : "none";
+        listNode.dataset.rendered = '0';
         group.appendChild(listNode);
-        catData.nodes.forEach(node => {
-            const isSelected = activeConfig === `${category}:${node.id}`;
-            const isChain = node.protocol === 'chain';
-            const item = document.createElement('div');
-            item.className = `config-item${isSelected ? ' selected' : ''}`;
-
-            // Chain nodes show hop labels instead of address:port
-            const isGroup = _isGroupNode(node);
-            let metaLine;
-            if (isGroup) {
-                const g = _findPolicyGroup(node.id);
-                metaLine = g ? _policyGroupMeta(g) : '';
-            } else if (isChain) {
-                const chainHops = parseChainHops(node.rawUri);
-                metaLine = chainHops.length
-                    ? `⛓ CHAIN: ${chainHops.map(hop => hop.split('://')[0].toUpperCase()).join(' → ')}`
-                    : '⛓ CHAIN';
-            } else {
-                // Assigned via textContent below, so no manual escaping here.
-                metaLine = `${(node.protocol || '').toUpperCase()} | ${bracketIPv6(node.address)}:${node.port}`;
-            }
-
-            const info = document.createElement('div');
-            info.className = 'config-info';
-            info.style.cssText = "flex: 1; display: flex; flex-direction: column;";
-            const nameEl = document.createElement('div');
-            nameEl.className = 'config-name';
-            nameEl.textContent = node.name;
-            const metaEl = document.createElement('div');
-            metaEl.className = 'config-meta';
-            metaEl.textContent = metaLine;
-            info.appendChild(nameEl);
-            info.appendChild(metaEl);
-            info.addEventListener('click', () => selectNode(category, node.id));
-            if (!isGroup) {
-                const flagImg = _mkFlagImg(node);
-                flagImg.addEventListener('click', () => selectNode(category, node.id));
-                item.appendChild(flagImg);          // left of the name
-            }
-            item.appendChild(info);
-
-            const actions = document.createElement('div');
-            actions.className = 'node-actions-container';
-            if (isSelected) {
-                const pin = document.createElement('span');
-                pin.textContent = '📌';
-                actions.appendChild(pin);
-            }
-
-            const nodeMenuWrap = document.createElement('div');
-            nodeMenuWrap.className = 'node-menu-container';
-            nodeMenuWrap.style.cssText = "display: flex; align-items: center; justify-content: flex-end; gap: 8px; position: relative;";
-
-            const pingSpan = document.createElement('span');
-            pingSpan.id = `ping-${category}-${node.id}`;
-            pingSpan.className = 'ping-info';
-            pingSpan.style.cssText = "text-align: right; white-space: nowrap;";
-            _restorePingResult(pingSpan, category, node.id);
-            if (!isGroup) nodeMenuWrap.appendChild(pingSpan);
-
-            const nodeKebab = _mkButton("⋮", 'btn-menu-trigger', function (e) { toggleNodeMenu(e, this); });
-            nodeKebab.style.flexShrink = '0';
-            nodeMenuWrap.appendChild(nodeKebab);
-
-            const nodeDropdown = document.createElement('div');
-            nodeDropdown.className = 'node-dropdown-menu';
-            // Chain nodes open the chain modal; regular nodes open edit-node-modal
-            nodeDropdown.appendChild(_mkButton(t('menu_edit'), '', (e) => {
-                if (isGroup) { e.stopPropagation(); closeAllMenus(); openPolicyGroupModal(node.id); return; }
-                return isChain ? openProxyChainEditModal(e, category, node.id)
-                               : openEditNodeModal(e, category, node.id);
-            }));
-            nodeDropdown.appendChild(_mkButton(t('menu_move_node'), '',
-                (e) => openMoveNodeModal(e, category, node.id)));
-            if (isGroup) {
-                nodeDropdown.appendChild(_mkButton(t('menu_delete'), 'btn-delete-item',
-                    (e) => deleteNode(e, category, node.id)));
-                nodeMenuWrap.appendChild(nodeDropdown);
-                actions.appendChild(nodeMenuWrap);
-                item.appendChild(actions);
-                listNode.appendChild(item);
-                return;
-            }
-            nodeDropdown.appendChild(_mkButton(t('menu_copy_payload'), '',
-                (e) => copyNodePayloadUrl(e, category, node.id)));
-            nodeDropdown.appendChild(_mkButton(t('menu_copy_full_config'), '',
-                (e) => copyNodeFullConfig(e, category, node.id)));
-            nodeDropdown.appendChild(_mkButton(t('menu_tcping'), 'btn-ping-category',
-                (e) => runNodeTest(e, category, node.id, 'tcp')));
-            nodeDropdown.appendChild(_mkButton(t('menu_check_http'), 'btn-ping-category',
-                (e) => runNodeTest(e, category, node.id, 'http')));
-            nodeDropdown.appendChild(_mkButton(t('menu_check_ip'), 'btn-ping-category',
-                (e) => runNodeTest(e, category, node.id, 'ip')));
-            nodeDropdown.appendChild(_mkButton(t('menu_get_flag'), 'btn-ping-category',
-                (e) => runNodeFlag(e, category, node.id)));
-            nodeDropdown.appendChild(_mkButton(t('menu_delete'), 'btn-delete-item',
-                (e) => deleteNode(e, category, node.id)));
-            nodeMenuWrap.appendChild(nodeDropdown);
-
-            actions.appendChild(nodeMenuWrap);
-            item.appendChild(actions);
-            listNode.appendChild(item);
-        });
+        if (isExpanded) _renderCategoryNodes(listNode, category, q);
         container.appendChild(group);
     }
 }
 
 function toggleCategoryExpand(event, category) {
     event.stopPropagation();
-    categoryExpandedState[category] = !categoryExpandedState[category];
-    renderProfiles();
+    const next = !categoryExpandedState[category];
+    categoryExpandedState[category] = next;
+    const group = Array.from(document.querySelectorAll('#profiles-container > .category-group'))
+        .find(g => g.dataset.category === category);
+    const listNode = group && group.querySelector('.nodes-list');
+    if (!group || !listNode) { renderProfiles(); return; }
+    if (event.currentTarget) event.currentTarget.textContent = next ? "▽" : "▷";
+    if (next && listNode.dataset.rendered !== '1') {
+        _renderCategoryNodes(listNode, category, _nodeSearchQuery);
+    }
+    listNode.style.display = next ? "block" : "none";
 }
 
 function toggleCategoryMenu(event, button) {
@@ -2360,14 +2373,55 @@ function toggleCategoryMenu(event, button) {
     }
 }
 
-function toggleNodeMenu(event, button) {
+function toggleNodeMenu(event, button, category, nodeId) {
     event.stopPropagation();
-    const currentMenu = button.nextElementSibling;
-    const isOpen = currentMenu.classList.contains('show');
+    const wasSame = _sharedNodeMenuOwner && _sharedNodeMenuOwner.btn === button
+        && _sharedNodeDropdown && _sharedNodeDropdown.classList.contains('show');
     closeAllMenus();
-    if (!isOpen) {
-        currentMenu.classList.add('show');
+    if (wasSame) return;
+
+    const node = profiles[category]?.nodes?.find(n => n.id === nodeId);
+    if (!node) return;
+    const isGroup = _isGroupNode(node);
+    const isChain = node.protocol === 'chain';
+    const menu = _ensureSharedNodeMenu();
+    menu.textContent = '';
+
+    menu.appendChild(_mkButton(t('menu_edit'), '', (e) => {
+        if (isGroup) { e.stopPropagation(); closeAllMenus(); openPolicyGroupModal(node.id); return; }
+        return isChain ? openProxyChainEditModal(e, category, node.id)
+                       : openEditNodeModal(e, category, node.id);
+    }));
+    menu.appendChild(_mkButton(t('menu_move_node'), '',
+        (e) => openMoveNodeModal(e, category, node.id)));
+    if (isGroup) {
+        menu.appendChild(_mkButton(t('menu_delete'), 'btn-delete-item',
+            (e) => deleteNode(e, category, node.id)));
+    } else {
+        menu.appendChild(_mkButton(t('menu_copy_payload'), '',
+            (e) => copyNodePayloadUrl(e, category, node.id)));
+        menu.appendChild(_mkButton(t('menu_show_qr'), '',
+            (e) => openNodeQrModal(e, category, node.id)));
+        menu.appendChild(_mkButton(t('menu_copy_full_config'), '',
+            (e) => copyNodeFullConfig(e, category, node.id)));
+        menu.appendChild(_mkButton(t('menu_tcping'), 'btn-ping-category',
+            (e) => runNodeTest(e, category, node.id, 'tcp')));
+        menu.appendChild(_mkButton(t('menu_check_http'), 'btn-ping-category',
+            (e) => runNodeTest(e, category, node.id, 'http')));
+        menu.appendChild(_mkButton(t('menu_check_ip'), 'btn-ping-category',
+            (e) => runNodeTest(e, category, node.id, 'ip')));
+        menu.appendChild(_mkButton(t('menu_get_flag'), 'btn-ping-category',
+            (e) => runNodeFlag(e, category, node.id)));
+        menu.appendChild(_mkButton(t('menu_delete'), 'btn-delete-item',
+            (e) => deleteNode(e, category, node.id)));
     }
+
+    const wrap = button.parentElement;
+    const itemEl = button.closest('.config-item');
+    if (itemEl) itemEl.classList.add('menu-open');
+    wrap.appendChild(menu);
+    menu.classList.add('show');
+    _sharedNodeMenuOwner = { btn: button, category, nodeId, itemEl };
 }
 
 async function deleteNode(event, category, id) {
@@ -2541,18 +2595,23 @@ function getFullNodeDetails(node) {
 
     if (protocol === 'vmess') {
         try {
-            const base64Part = uri.includes("://") ? uri.split("://")[1] : uri;
+            const base64Part = uri.includes("://") ? uri.split("://")[1].split('#')[0] : uri;
             const rawJson = decodeBase64(base64Part.trim());
             const c = JSON.parse(rawJson);
             d.address = c.add || "";
             d.port = c.port || "443";
             d.uuid = c.id || "";
-            d.encryption = c.scy || "none";
+            d.encryption = c.scy || "auto";
             d.network = c.net || "tcp";
             d.security = c.tls || "none";
             d.sni = c.sni || "";
             d.alpn = c.alpn || "";
-            d.allowInsecure = c.allowInsecure === true || c.allowInsecure === "1" || c.allowInsecure === 1;
+            d.fingerprint = c.fp || "chrome";
+            d.publicKey = c.pbk || "";
+            d.shortId = c.sid || "";
+            d.spiderX = c.spx || "";
+            d.pqv = c.pqv || "";
+            d.allowInsecure = false;
             d.pcs = c.pcs || "";
             d.ech = c.ech || "";
             d.vcn = c.vcn || "";
@@ -3062,12 +3121,14 @@ function serializeNodeDetailsToUri(d, protocol) {
     }
 
     if (protocol === 'vmess') {
+        const isSec = d.security === 'tls' || d.security === 'reality';
         let c = {
             v: "2", ps: d.name, add: d.address, port: parseInt(d.port) || 443, id: d.uuid,
-            aid: parseInt(d.alterId) || 0, scy: d.encryption || "none", net: d.network,
-            tls: d.security === 'tls' ? 'tls' : 'none',
-            sni: d.security === 'tls' ? d.sni : "",
+            aid: parseInt(d.alterId) || 0, scy: d.encryption || "auto", net: d.network,
+            tls: isSec ? d.security : 'none',
+            sni: isSec ? d.sni : "",
             alpn: d.security === 'tls' ? d.alpn : "",
+            fp: isSec ? (d.fingerprint || "") : "",
             type: "none", host: "", path: ""
         };
         if (d.security === 'tls') {
@@ -3075,6 +3136,11 @@ function serializeNodeDetailsToUri(d, protocol) {
             if (d.pcs) c.pcs = d.pcs;
             if (d.ech) c.ech = d.ech;
             if (d.vcn) c.vcn = d.vcn;
+        } else if (d.security === 'reality') {
+            if (d.publicKey) c.pbk = d.publicKey;
+            if (d.shortId) c.sid = d.shortId;
+            if (d.spiderX) c.spx = d.spiderX;
+            if (d.pqv) c.pqv = d.pqv;
         }
         if (d.network === 'tcp') {
             c.type = d.tcpHeaderType || "none";
@@ -3426,7 +3492,10 @@ function _populateEditModal(node, isNew = false) {
     document.getElementById('edit-hy2-max-packet').value = d.hy2MaxPacket || '';
     document.getElementById('edit-hy2-ech').value = d.ech || '';
     document.getElementById('edit-hy2-pcs').value = d.pcs || '';
-    document.getElementById('edit-hy2-allowinsecure').checked = !!d.allowInsecure;
+    document.getElementById('edit-hy2-allowinsecure').checked = false;
+    if (proto === 'hysteria2' && d.allowInsecure && !d.pcs) {
+        showToast(t('toast_hy2_insecure_ignored'), 'info');
+    }
     _updateHy2ObfsVisibility();
     document.getElementById('edit-hy2-port-hopping').value = d.hy2PortHopping;
     document.getElementById('edit-hy2-hop-interval').value = d.hy2HopInterval;
@@ -3511,7 +3580,7 @@ function _populateEditModal(node, isNew = false) {
     }
 
     updateEditFormVisibility();
-    applyI18n();
+    applyI18n(document.getElementById('edit-node-modal'));
     document.getElementById('edit-node-modal').style.display = 'block';
 }
 
@@ -3683,7 +3752,7 @@ function _collectEditFormData() {
         // Hysteria2 has its own TLS inputs (the generic Security section is hidden).
         d.ech = document.getElementById('edit-hy2-ech').value.trim();
         d.pcs = document.getElementById('edit-hy2-pcs').value.trim();
-        d.allowInsecure = document.getElementById('edit-hy2-allowinsecure').checked;
+        d.allowInsecure = false;
         if (d.hy2ObfsType === 'none') {
             d.hy2ObfsPassword = "";
             d.hy2MinPacket = "";
@@ -3811,6 +3880,8 @@ function openEditSubModal(category) {
     document.getElementById('edit-sub-insecure').checked = catData.insecure === true; // default false
     document.getElementById('edit-sub-autoupdate').checked = catData.autoupdate === true; // default false
     document.getElementById('edit-sub-useragent').value = catData.useragent || DEFAULT_SUB_USERAGENT;
+    const subIntEl = document.getElementById('edit-sub-interval');
+    if (subIntEl) subIntEl.value = Math.max(1, Math.min(168, parseInt(catData.intervalHours, 10) || 1));
     document.getElementById('edit-sub-modal').dataset.originalCat = category;
     document.getElementById('edit-sub-modal').style.display = 'block';
 }
@@ -3828,6 +3899,8 @@ function saveEditedSubscription() {
     const newInsecure = document.getElementById('edit-sub-insecure').checked;
     const newAutoUpdate = document.getElementById('edit-sub-autoupdate').checked;
     const newUserAgent = document.getElementById('edit-sub-useragent').value.trim() || DEFAULT_SUB_USERAGENT;
+    const subIntEl = document.getElementById('edit-sub-interval');
+    const newIntervalHours = subIntEl ? Math.max(1, Math.min(168, parseInt(subIntEl.value, 10) || 1)) : 1;
 
     if (!newName) return;
     if (!profiles[originalCat]) return;
@@ -3855,6 +3928,7 @@ function saveEditedSubscription() {
     profiles[newName].insecure = newInsecure;
     profiles[newName].autoupdate = newAutoUpdate;
     profiles[newName].useragent = newUserAgent;
+    profiles[newName].intervalHours = newIntervalHours;
 
     saveProfiles();
     closeEditSubModal();
@@ -3892,6 +3966,7 @@ function deduplicateCategory(category) {
 function closeAllMenus() {
     document.querySelectorAll('.category-dropdown-menu').forEach(menu => menu.classList.remove('show'));
     document.querySelectorAll('.node-dropdown-menu').forEach(menu => menu.classList.remove('show'));
+    _detachSharedNodeMenu();
     closeImportAddMenu();
     closeDashMenu();
     closeTabMenu();
@@ -5265,7 +5340,7 @@ function renderLanBypassList() {
         });
     });
     box.innerHTML = html;
-    applyI18n();
+    applyI18n(box);
     updateLanBypassSummary();
 }
 
@@ -6580,16 +6655,33 @@ const _runningCategoryTests = new Set();   // "<mode>\0<category>"
 
 function _pingKey(category, nodeId) { return category + '\u0000' + nodeId; }
 
-function _setPingResult(category, nodeId, text, color) {
+function _setPingResult(category, nodeId, text, color, delayMs) {
     const r = { text, color };
     _probeResults.set(_pingKey(category, nodeId), r);
+    if (typeof delayMs === 'number' && !isNaN(delayMs)) {
+        const node = profiles[category]?.nodes?.find(n => n.id === nodeId);
+        if (node) {
+            node.delay = delayMs >= 0 ? Math.round(delayMs) : -1;
+            node.testedAt = Date.now();
+            _scheduleSaveProfiles();
+        }
+    }
     const span = document.getElementById(`ping-${category}-${nodeId}`);
     if (span) { span.innerText = r.text; span.style.color = r.color; }
 }
 
-function _restorePingResult(span, category, nodeId) {
+function _restorePingResult(span, category, nodeId, node) {
     const r = _probeResults.get(_pingKey(category, nodeId));
-    if (r) { span.innerText = r.text; span.style.color = r.color; }
+    if (r) { span.innerText = r.text; span.style.color = r.color; return; }
+    if (node && typeof node.delay === 'number') {
+        if (node.delay >= 0) {
+            span.innerText = `${node.delay}ms`;
+            span.style.color = PING_GREEN;
+        } else {
+            span.innerText = '?';
+            span.style.color = PING_RED;
+        }
+    }
 }
 
 // TCPing: one handshake to the node's server. UDP-based nodes have no TCP port to time -> N/A.
@@ -6598,14 +6690,14 @@ async function _runTcping(node, show, log) {
     try {
         baseCfgStr = _resolveNodeConfigStr(node);
         target = _nodeProbeTarget(JSON.parse(baseCfgStr));
-    } catch (e) { show("?", PING_RED); return; }
+    } catch (e) { show("?", PING_RED, -1); return; }
     if (!target || target.udp) { show("N/A", PING_MUTED); return; }
     const host = await _resolveDialHosts(baseCfgStr, target);
     _logDial(log, target, host);
-    if (!host) { show("?", PING_RED); return; }
+    if (!host) { show("?", PING_RED, -1); return; }
     const ms = await _tcpPing(host, target.port, TCPING_TIMEOUT_MS);
     log(`tcping: ${ms >= 0 ? ms + 'ms' : 'failed'}`);
-    if (ms >= 0) show(`${ms}ms`, PING_GREEN); else show("?", PING_RED);
+    if (ms >= 0) show(`${ms}ms`, PING_GREEN, ms); else show("?", PING_RED, -1);
 }
 
 // One real-delay attempt against one URL. Returns ms, or -1.
@@ -6659,7 +6751,101 @@ async function _runRealDelay(node, show, fallback, log) {
         log(`http ${url}: ${ms >= 0 ? ms + 'ms' : 'failed'}`);
         if (ms >= 0) break;
     }
-    if (ms >= 0) show(`${ms}ms`, PING_GREEN); else show("?", PING_RED);
+    if (ms >= 0) show(`${ms}ms`, PING_GREEN, ms); else show("?", PING_RED, -1);
+}
+
+const OBS_BATCH_SIZE = 20;
+
+function _buildXrayBatchObsConfig(items, slot, probeUrl = DELAY_TEST_URL) {
+    const testIp = `127.17.1.${10 + slot}`;
+    const testPort = 21000 + slot;
+    const tmpFile = `${STUB_DIR}/run/nodetest/batch_${slot}.json`;
+    const outbounds = [];
+    const mergedDnsHosts = { ...DEFAULT_DNS_HOSTS };
+    const tags = [];
+    let baseDns = null;
+
+    items.forEach((item, idx) => {
+        const tag = `proxy-${idx}`;
+        tags.push(tag);
+        const cfg = JSON.parse(item.baseCfgStr);
+        if (cfg.error) throw new Error(cfg.error);
+        if (!baseDns && cfg.dns && typeof cfg.dns === 'object') {
+            baseDns = { ...cfg.dns, hosts: mergedDnsHosts };
+        }
+        const outs = Array.isArray(cfg.outbounds) ? cfg.outbounds : [];
+        if (outs.length === 1) {
+            const o = JSON.parse(JSON.stringify(outs[0]));
+            o.tag = tag;
+            outbounds.push(o);
+        } else if (outs.length > 1) {
+            const tagMap = {};
+            outs.forEach((o, k) => {
+                if (!o || !o.tag) return;
+                if (o.tag === 'proxy' || o.tag === 'proxy-out') tagMap[o.tag] = tag;
+                else tagMap[o.tag] = `obshop-${idx}-${k}`;
+            });
+            outs.forEach((o) => {
+                const clone = JSON.parse(JSON.stringify(o));
+                if (clone.tag && tagMap[clone.tag]) clone.tag = tagMap[clone.tag];
+                if (clone.streamSettings?.sockopt?.dialerProxy && tagMap[clone.streamSettings.sockopt.dialerProxy]) {
+                    clone.streamSettings.sockopt.dialerProxy = tagMap[clone.streamSettings.sockopt.dialerProxy];
+                }
+                outbounds.push(clone);
+            });
+        }
+    });
+
+    const cfgObj = {
+        log: { loglevel: "none" },
+        inbounds: [],
+        outbounds,
+        api: { tag: "api", listen: `${testIp}:${testPort}`, services: ["ObservatoryService"] },
+        observatory: {
+            subjectSelector: ["proxy-"],
+            probeUrl: probeUrl,
+            probeInterval: "60s",
+            enableConcurrency: true
+        }
+    };
+    if (baseDns) cfgObj.dns = baseDns;
+    if (MV_NONROOT) _stripSockoptMarks(cfgObj);
+    return { testIp, testPort, tmpFile, tags, configStr: JSON.stringify(cfgObj) };
+}
+
+async function _runObsProbeBatch(items, probeUrl = DELAY_TEST_URL) {
+    const slot = await _acquireTestSlot();
+    try {
+        let built;
+        try {
+            built = _buildXrayBatchObsConfig(items, slot, probeUrl);
+        } catch (e) { return null; }
+        const { testIp, testPort, tmpFile, tags, configStr } = built;
+        const finalConfig = await _pinProbeDns(configStr);
+        if (finalConfig.length > 80000) return null;
+        if (typeof window._runObsProbeBatch === 'function') {
+            return await window._runObsProbeBatch(items, slot, finalConfig, OBS_WAIT_MS, tags);
+        }
+        const configB64 = utoa(finalConfig);
+        const tagArgs = tags.map(tg => shQuote(tg)).join(' ');
+        const innerCmd = `RES=$(${shQuote(MODDIR + '/bin/xhuskydg_helper')} obsprobe ${testIp}:${testPort} ${OBS_WAIT_MS} ${tagArgs} 2>/dev/null)`;
+        const output = await execShellAsync(
+            `timeout 22 sh -c ${shQuote(_buildProbeScript(tmpFile, configB64, innerCmd, 0))}`
+        );
+        const resMap = {};
+        let found = 0;
+        (output || '').split('\n').forEach(line => {
+            const f = line.trim().split('\t');
+            if (f.length >= 3 && f[0].startsWith('proxy-')) {
+                const ms = parseInt(f[2], 10);
+                resMap[f[0]] = (f[1] === '1' && !isNaN(ms) && ms >= 0) ? Math.max(ms, 1) : -1;
+                found++;
+            }
+        });
+        return found > 0 ? resMap : null;
+    } finally {
+        _releaseTestSlot(slot);
+    }
 }
 
 // Check IP: the egress address, fetched by the HTTP bridge through a throwaway socks inbound
@@ -6710,9 +6896,9 @@ async function _execNodeProbe(node, category, mode, opts = {}) {
     const run = ++_probeRunCounter;
     _probeRun.set(key, run);
     const log = opts.log ? (line) => opts.log.push('  ' + line) : () => {};
-    const show = (text, color) => {
+    const show = (text, color, delayMs) => {
         if (text !== "...") log(`=> ${text}`);
-        if (_probeRun.get(key) === run) _setPingResult(category, node.id, text, color);
+        if (_probeRun.get(key) === run) _setPingResult(category, node.id, text, color, delayMs);
     };
     show("...", PING_MUTED);
     try {
@@ -6753,21 +6939,78 @@ function copyTestLog() {
     );
 }
 
+let _lastCategoryTestLog = '';
+let _lastCategoryTestTitle = '';
+
+function openLastTestLog() {
+    if (!_lastCategoryTestLog) return;
+    showTestLog(_lastCategoryTestTitle || t('btn_view_testlog'), _lastCategoryTestLog);
+}
+
 // Whole category. A category already running the same test is left alone.
 async function _pingCategory(category, mode) {
     const catData = profiles[category];
-    if (!catData || !catData.nodes || catData.nodes.length === 0) return;
+    if (!catData || !catData.nodes || catData.nodes.length === 0) return { log: '', ok: 0, fail: 0 };
     const guard = mode + '\u0000' + category;
-    if (_runningCategoryTests.has(guard)) return;
+    if (_runningCategoryTests.has(guard)) return null;
     _runningCategoryTests.add(guard);
     try {
-        const limit = mode === 'tcp' ? TCPING_CONCURRENCY : NODE_TEST_CONCURRENCY;
-        // One buffer per node, so concurrent tests do not interleave their lines.
         const nodes = catData.nodes.filter(n => !_isGroupNode(n));
         const logs = nodes.map(n => [`[${n.remark || n.name || n.id}]`]);
-        await parallelWithLimit(nodes.map((node, i) => ({ node, log: logs[i] })), limit,
-            ({ node, log }) => _execNodeProbe(node, category, mode, { fallback: false, log }));
-        return logs.map(l => l.join('\n')).join('\n\n');
+        let okCount = 0, failCount = 0;
+
+        if (mode === 'http' && nodes.length > 1) {
+            const batchItems = [];
+            nodes.forEach((node, idx) => {
+                const key = _pingKey(category, node.id);
+                const run = ++_probeRunCounter;
+                _probeRun.set(key, run);
+                _setPingResult(category, node.id, '...', PING_MUTED);
+                try {
+                    const baseCfgStr = _resolveNodeConfigStr(node);
+                    batchItems.push({ node, idx, run, key, baseCfgStr });
+                } catch (e) {
+                    logs[idx].push('  error: ' + (e.message || e));
+                    _setPingResult(category, node.id, '?', PING_RED, -1);
+                    failCount++;
+                }
+            });
+
+            for (let off = 0; off < batchItems.length; off += OBS_BATCH_SIZE) {
+                const chunk = batchItems.slice(off, off + OBS_BATCH_SIZE);
+                const batchRes = await _runObsProbeBatch(chunk, DELAY_TEST_URL);
+                if (batchRes) {
+                    for (let i = 0; i < chunk.length; i++) {
+                        const item = chunk[i];
+                        const tag = `proxy-${i}`;
+                        const ms = (tag in batchRes) ? batchRes[tag] : -1;
+                        logs[item.idx].push(`  http ${DELAY_TEST_URL}: ${ms >= 0 ? ms + 'ms' : 'failed'}`);
+                        if (ms >= 0) {
+                            okCount++;
+                            if (_probeRun.get(item.key) === item.run) _setPingResult(category, item.node.id, `${ms}ms`, PING_GREEN, ms);
+                        } else {
+                            failCount++;
+                            if (_probeRun.get(item.key) === item.run) _setPingResult(category, item.node.id, '?', PING_RED, -1);
+                        }
+                    }
+                } else {
+                    await parallelWithLimit(chunk, NODE_TEST_CONCURRENCY, async (item) => {
+                        await _execNodeProbe(item.node, category, 'http', { fallback: false, log: logs[item.idx] });
+                        const n = profiles[category]?.nodes?.find(x => x.id === item.node.id);
+                        if (n && typeof n.delay === 'number' && n.delay >= 0) okCount++; else failCount++;
+                    });
+                }
+            }
+            return { log: logs.map(l => l.join('\n')).join('\n\n'), ok: okCount, fail: failCount };
+        }
+
+        const limit = mode === 'tcp' ? TCPING_CONCURRENCY : NODE_TEST_CONCURRENCY;
+        await parallelWithLimit(nodes.map((node, i) => ({ node, log: logs[i] })), limit, async ({ node, log }) => {
+            await _execNodeProbe(node, category, mode, { fallback: false, log });
+            const n = profiles[category]?.nodes?.find(x => x.id === node.id);
+            if (n && typeof n.delay === 'number' && n.delay >= 0) okCount++; else failCount++;
+        });
+        return { log: logs.map(l => l.join('\n')).join('\n\n'), ok: okCount, fail: failCount };
     } finally {
         _runningCategoryTests.delete(guard);
     }
@@ -6779,8 +7022,176 @@ async function runCategoryTest(event, category, mode) {
     closeAllMenus();
     if (_runningCategoryTests.has(mode + '\u0000' + category)) return;
     showToast(`${t(_TEST_TOAST_KEY[mode])}${category}...`, 'info');
-    const log = await _pingCategory(category, mode);
-    if (log) showTestLog(`${t(_TEST_LOG_MODE_KEY[mode])} - ${category}`, log);
+    const res = await _pingCategory(category, mode);
+    if (res && res.log) {
+        _lastCategoryTestLog = res.log;
+        _lastCategoryTestTitle = `${t(_TEST_LOG_MODE_KEY[mode])} - ${category}`;
+        const btn = document.getElementById('btn-view-last-testlog');
+        if (btn) btn.style.display = '';
+        showToast(t('toast_test_summary', { name: category, ok: res.ok, fail: res.fail }), res.ok > 0 ? 'success' : 'info');
+    }
+}
+
+let _testAllRunning = false;
+async function testAllCategories() {
+    if (_testAllRunning) return;
+    _testAllRunning = true;
+    try {
+        const cats = Object.keys(profiles || {}).filter(c => (profiles[c]?.nodes || []).some(n => !_isGroupNode(n)));
+        for (const cat of cats) {
+            await runCategoryTest(null, cat, 'http');
+        }
+    } finally {
+        _testAllRunning = false;
+    }
+}
+
+function sortCategoryByDelay(category) {
+    const cat = profiles[category];
+    if (!cat || !Array.isArray(cat.nodes) || cat.nodes.length < 2) return;
+    const rank = (n) => {
+        if (_isGroupNode(n)) return 3;
+        if (typeof n.delay !== 'number') return 1;
+        return n.delay >= 0 ? 0 : 2;
+    };
+    cat.nodes.sort((a, b) => {
+        const ra = rank(a), rb = rank(b);
+        if (ra !== rb) return ra - rb;
+        if (ra === 0) return a.delay - b.delay;
+        return 0;
+    });
+    saveProfiles();
+    renderProfiles();
+    showToast(t('toast_nodes_sorted'), 'success');
+}
+
+async function removeFailedNodes(category) {
+    const cat = profiles[category];
+    if (!cat || !Array.isArray(cat.nodes)) return;
+    const isFailed = (n) => !_isGroupNode(n) && (n.delay === -1 || _probeResults.get(_pingKey(category, n.id))?.text === '?');
+    const count = cat.nodes.filter(isFailed).length;
+    if (count === 0) {
+        showToast(t('toast_failed_removed', { count: 0 }), 'info');
+        return;
+    }
+    if (!await showConfirm(t('confirm_remove_failed', { count }))) return;
+    cat.nodes = cat.nodes.filter(n => !isFailed(n));
+    if (activeConfig && activeConfig.startsWith(category + ':')) {
+        const activeId = activeConfig.slice(category.length + 1);
+        if (!cat.nodes.some(n => n.id === activeId)) {
+            activeConfig = null;
+            saveActiveConfig();
+        }
+    }
+    _refreshIfPolicyGroupsUsed();
+    saveProfiles();
+    renderProfiles();
+    showToast(t('toast_failed_removed', { count }), 'success');
+}
+
+let _qrLibLoaded = false;
+function _ensureQrLib() {
+    if (typeof MVQr !== 'undefined') return Promise.resolve();
+    if (_qrLibLoaded) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = 'qrcode.js';
+        s.onload = () => { _qrLibLoaded = true; resolve(); };
+        s.onerror = reject;
+        document.head.appendChild(s);
+    });
+}
+
+let _currentQrUri = '';
+let _currentQrName = 'node';
+
+async function openNodeQrModal(event, category, nodeId) {
+    if (event) event.stopPropagation();
+    closeAllMenus();
+    const node = profiles[category]?.nodes?.find(n => n.id === nodeId);
+    if (!node || !node.rawUri) return;
+    try {
+        await _ensureQrLib();
+        const svg = MVQr.toSvg(node.rawUri, 4);
+        const box = document.getElementById('qr-box');
+        if (box) box.innerHTML = svg;
+        _currentQrUri = node.rawUri;
+        _currentQrName = (_nodeRemark(node) || 'node').replace(/[^a-zA-Z0-9._-]+/g, '_');
+        const label = document.getElementById('qr-node-name');
+        if (label) label.textContent = _nodeRemark(node);
+        const modal = document.getElementById('qr-modal');
+        if (modal) modal.style.display = 'block';
+    } catch (e) {
+        showToast(t('toast_qr_decode_failed'), 'error');
+    }
+}
+
+function closeQrModal() {
+    const modal = document.getElementById('qr-modal');
+    if (modal) modal.style.display = 'none';
+}
+
+function copyQrUri() {
+    if (!_currentQrUri) return;
+    navigator.clipboard.writeText(_currentQrUri).then(
+        () => showToast(t('toast_node_payload_copied'), 'success'),
+        () => showToast(t('toast_node_payload_copy_fail'), 'error')
+    );
+}
+
+function saveQrPng() {
+    const svgEl = document.querySelector('#qr-box svg');
+    if (!svgEl) return;
+    const svgStr = new XMLSerializer().serializeToString(svgEl);
+    const img = new Image();
+    img.onload = () => {
+        const size = Math.max(img.width || 320, 320);
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, size, size);
+        ctx.drawImage(img, 0, 0, size, size);
+        const a = document.createElement('a');
+        a.href = canvas.toDataURL('image/png');
+        a.download = `${_currentQrName || 'node'}.png`;
+        a.click();
+    };
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgStr);
+}
+
+function triggerQrImport() {
+    const inp = document.getElementById('qr-file-input');
+    if (inp) inp.click();
+}
+
+async function handleQrFileImport(event) {
+    const file = event?.target?.files?.[0];
+    if (event?.target) event.target.value = '';
+    if (!file) return;
+    try {
+        if (typeof BarcodeDetector === 'undefined') {
+            showToast(t('toast_qr_decode_failed'), 'error');
+            return;
+        }
+        const detector = new BarcodeDetector({ formats: ['qr_code'] });
+        const bmp = await createImageBitmap(file);
+        const codes = await detector.detect(bmp);
+        if (bmp.close) bmp.close();
+        const raw = (codes && codes[0] && codes[0].rawValue) ? codes[0].rawValue.trim() : '';
+        const uris = extractUrisFromText(raw);
+        if (!uris.length) {
+            showToast(t('toast_qr_decode_failed'), 'error');
+            return;
+        }
+        parseAndAppendNodes('Manual', uris);
+        saveProfiles();
+        renderProfiles();
+        showToast(t('toast_nodes_added', { count: uris.length }), 'success');
+    } catch (e) {
+        showToast(t('toast_qr_decode_failed'), 'error');
+    }
 }
 
 async function runNodeTest(event, category, nodeId, mode) {
@@ -6985,60 +7396,107 @@ function _logClassifyLine(text) {
     return 'info';
 }
 
-function _logRenderLines() {
-    const output = document.getElementById('log-output');
-    const emptyState = document.getElementById('log-empty-state');
-    if (!output) return;
+let _logRefreshBusy = false;
+let _logPaused = false;
+let _logSearchQuery = '';
+let _logDomNodes = [];
+let _logCursor = '0:0';
 
-    if (_logAllLines.length === 0) {
+function toggleLogPause() {
+    _logPaused = !_logPaused;
+    const btn = document.getElementById('btn-log-pause');
+    if (btn) btn.textContent = t(_logPaused ? 'btn_log_resume' : 'btn_log_pause');
+}
+
+function onLogSearchInput(val) {
+    _logSearchQuery = String(val || '').trim().toLowerCase();
+    for (let i = 0; i < _logDomNodes.length; i++) {
+        const el = _logDomNodes[i];
+        const matchSearch = !_logSearchQuery || (el.dataset.textLower || '').indexOf(_logSearchQuery) !== -1;
+        el.style.display = matchSearch ? '' : 'none';
+    }
+    _logUpdateLineCount();
+}
+
+function _logUpdateLineCount() {
+    const cnt = document.getElementById('log-line-count');
+    if (!cnt) return;
+    const total = _logDomNodes.length;
+    if (total === 0) { cnt.textContent = '— lines'; return; }
+    let visible = 0;
+    for (let i = 0; i < total; i++) {
+        const el = _logDomNodes[i];
+        if (!el.classList.contains('log-hidden') && el.style.display !== 'none') visible++;
+    }
+    cnt.textContent = (_logCurrentFilter !== 'all' || _logSearchQuery)
+        ? `${total} lines (${visible} shown)`
+        : `${total} lines`;
+}
+
+function _logClearDom(output) {
+    for (let i = 0; i < _logDomNodes.length; i++) _logDomNodes[i].remove();
+    _logDomNodes = [];
+    if (output) output.querySelectorAll('.log-line').forEach(el => el.remove());
+    _logAllLines = [];
+    _logLineBase = 0;
+}
+
+function _logAppendLines(output, emptyState, lines, maxDomLines) {
+    if (!output) return;
+    if (lines.length === 0 && _logDomNodes.length === 0) {
         emptyState && (emptyState.style.display = '');
-        // clear existing line nodes
-        output.querySelectorAll('.log-line').forEach(el => el.remove());
-        document.getElementById('log-line-count').textContent = '— lines';
-        _logLineBase = 0;
+        _logUpdateLineCount();
         return;
     }
-
     emptyState && (emptyState.style.display = 'none');
-
-    // Diff: only append new lines (avoid full re-render flicker)
-    const existingCount = output.querySelectorAll('.log-line').length;
-    const newLines = _logAllLines.slice(existingCount);
-
-    newLines.forEach((text, i) => {
-        const lineNum = _logLineBase + existingCount + i + 1;
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < lines.length; i++) {
+        const text = lines[i];
+        const lineNum = _logLineBase + _logDomNodes.length + 1;
         const level = _logClassifyLine(text);
         const div = document.createElement('div');
         div.className = `log-line log-line--${level}${level === 'access' ? ' log-line--access' : ''}`;
         div.dataset.level = level;
-
-        // apply current filter
-        if (_logCurrentFilter !== 'all' && _logCurrentFilter !== level) {
-            div.classList.add('log-hidden');
-        }
+        const lower = text.toLowerCase();
+        div.dataset.textLower = lower;
+        if (_logCurrentFilter !== 'all' && _logCurrentFilter !== level) div.classList.add('log-hidden');
+        if (_logSearchQuery && lower.indexOf(_logSearchQuery) === -1) div.style.display = 'none';
 
         const numSpan = document.createElement('span');
         numSpan.className = 'log-line-num';
         numSpan.textContent = lineNum;
-
         const txtSpan = document.createElement('span');
         txtSpan.className = 'log-line-text';
         txtSpan.textContent = text;
-
         div.appendChild(numSpan);
         div.appendChild(txtSpan);
-        output.appendChild(div);
-    });
-
-    // Update line count
-    const visibleCount = output.querySelectorAll('.log-line:not(.log-hidden)').length;
-    document.getElementById('log-line-count').textContent =
-        `${_logAllLines.length} lines${_logCurrentFilter !== 'all' ? ` (${visibleCount} shown)` : ''}`;
-
-    // Auto-scroll to bottom if tail mode is on
-    if (_logTailEnabled) {
-        output.scrollTop = output.scrollHeight;
+        frag.appendChild(div);
+        _logDomNodes.push(div);
     }
+    output.appendChild(frag);
+    while (_logDomNodes.length > maxDomLines) {
+        const old = _logDomNodes.shift();
+        if (old) old.remove();
+        _logLineBase++;
+    }
+    _logUpdateLineCount();
+    if (_logTailEnabled) output.scrollTop = output.scrollHeight;
+}
+
+function _logRenderLines() {
+    const output = document.getElementById('log-output');
+    const emptyState = document.getElementById('log-empty-state');
+    if (!output) return;
+    if (_logAllLines.length === 0 && _logDomNodes.length === 0) {
+        emptyState && (emptyState.style.display = '');
+        _logClearDom(output);
+        _logUpdateLineCount();
+        return;
+    }
+    const existingCount = _logDomNodes.length;
+    const newLines = _logAllLines.slice(existingCount);
+    const nLines = Math.max(1, Math.min(5000, parseInt(document.getElementById('log-tail-lines')?.value || 200, 10) || 200));
+    _logAppendLines(output, emptyState, newLines, nLines);
 }
 
 // `proxy_control log_read N` always returns the LAST N lines, so once the log is
@@ -7061,46 +7519,62 @@ function _logSlideOffset(oldL, newL) {
 }
 
 function refreshLog() {
+    if (_logRefreshBusy || _logPaused) return;
+    _logRefreshBusy = true;
     const tailLines = document.getElementById('log-tail-lines')?.value || 200;
     const btn = document.getElementById('btn-log-refresh');
     btn && btn.querySelector('svg') && btn.classList.add('spinning');
 
     const dot = document.getElementById('log-status-dot');
-
     const nLines = Math.max(1, Math.min(5000, parseInt(tailLines, 10) || 200));
-    // Root: the service's in-RAM ring buffer. Non-root: tail the log file the VpnService writes
-    // inside the app's own directory.
+    const useCursor = !MV_NONROOT && !window.MV_REMOTE;
     const readCmd = MV_NONROOT
         ? `tail -n ${nLines} ${shQuote(LOG_FILE)} 2>/dev/null`
-        : `${MODDIR}/bin/xhuskydg_helper proxy_control log_read ${nLines}`;
+        : useCursor
+            ? `${MODDIR}/bin/xhuskydg_helper proxy_control log_read_since ${_logCursor} ${nLines}`
+            : `${MODDIR}/bin/xhuskydg_helper proxy_control log_read ${nLines}`;
     execShell(
         readCmd,
         (output) => {
+            _logRefreshBusy = false;
             btn && btn.classList.remove('spinning');
+            const logOut = document.getElementById('log-output');
+            const emptyState = document.getElementById('log-empty-state');
 
             if (!output || !output.trim()) {
-                _logAllLines = [];
-                _logRenderLines();
-                dot && dot.classList.remove('live');
+                if (!useCursor) {
+                    _logClearDom(logOut);
+                    _logRenderLines();
+                    dot && dot.classList.remove('live');
+                }
                 return;
             }
 
-            const newLines = output.split('\n').filter(l => l.length > 0);
+            const rawLines = output.split('\n').filter(l => l.length > 0);
+            if (rawLines[0] && rawLines[0].startsWith('@@CURSOR ')) {
+                const parts = rawLines[0].split(/\s+/);
+                const epoch = parts[1] || '0';
+                const seq = parts[2] || '0';
+                const reset = parts[3] === '1' || _logCursor === '0:0';
+                _logCursor = `${epoch}:${seq}`;
+                const added = rawLines.slice(1);
+                if (reset) _logClearDom(logOut);
+                for (let i = 0; i < added.length; i++) _logAllLines.push(added[i]);
+                if (_logAllLines.length > nLines) _logAllLines = _logAllLines.slice(_logAllLines.length - nLines);
+                _logAppendLines(logOut, emptyState, added, nLines);
+                dot && dot.classList.add('live');
+                return;
+            }
 
-            // Reconcile with what's already on screen. The old code only
-            // appended lines past the current count, so with a full N-line
-            // window nothing new was ever rendered.
-            const logOut = document.getElementById('log-output');
+            const newLines = rawLines;
             const drop = _logSlideOffset(_logAllLines, newLines);
             if (drop < 0) {
-                // No overlap: log flushed, xray restarted, or the window grew.
-                logOut?.querySelectorAll('.log-line').forEach(el => el.remove());
-                _logAllLines = [];
-                _logLineBase = 0;
+                _logClearDom(logOut);
             } else if (drop > 0) {
-                // Window slid: drop the oldest `drop` lines from the top.
-                const nodes = logOut ? logOut.querySelectorAll('.log-line') : [];
-                for (let i = 0; i < drop && i < nodes.length; i++) nodes[i].remove();
+                for (let i = 0; i < drop && _logDomNodes.length > 0; i++) {
+                    const old = _logDomNodes.shift();
+                    if (old) old.remove();
+                }
                 _logAllLines = _logAllLines.slice(drop);
                 _logLineBase += drop;
             }
@@ -8003,6 +8477,8 @@ function pollLatencyNonRoot() {
 
 function pollLatency() {
     if (MV_NONROOT) { pollLatencyNonRoot(); return; }
+    if (_latencyBusy || document.hidden || !_isLatencyTabActive()) return;
+    _latencyBusy = true;
     // One exec does all three jobs: refresh the liveness heartbeat, read the
     // latest probe result, and read the interface address dump. Sending the
     // heartbeat separately would have doubled the wakeup cost of polling.
@@ -8012,6 +8488,8 @@ function pollLatency() {
         `echo '${_LATENCY_ADDR_SPLIT_MARKER}'; ` +
         `cat ${shQuote(ADDR_INFO_FILE)} 2>/dev/null`,
         (output) => {
+            _latencyBusy = false;
+            if (document.hidden || !_isLatencyTabActive()) return;
             const dot = document.getElementById('latency-status-dot');
             const parts = (output || '').split(_LATENCY_ADDR_SPLIT_MARKER);
             const raw = (parts[0] || '').trim();
@@ -8959,7 +9437,14 @@ function _collectPolicyGroupsResolved(alsoId) {
     if (wanted.size === 0) return [];
     return _allPolicyGroups()
         .filter(g => wanted.has(g.id))
-        .map(g => ({ id: g.id, type: g.type, uris: _policyGroupNodes(g).map(n => n.rawUri) }));
+        .map(g => ({
+            id: g.id,
+            type: g.type,
+            expected: g.expected,
+            maxRTT: g.maxRTT,
+            tolerance: g.tolerance,
+            uris: _policyGroupNodes(g).map(n => n.rawUri)
+        }));
 }
 
 function _activeIsGroup() {
@@ -8976,6 +9461,12 @@ function _refreshIfPolicyGroupsUsed() {
     if (_activeIsGroup() || _enabledGroupRuleIds().size > 0) applyActiveConfig();
 }
 
+function updatePolicyGroupTypeVisibility() {
+    const type = document.getElementById('pg-type')?.value;
+    const box = document.getElementById('pg-leastload-fields');
+    if (box) box.style.display = type === 'leastLoad' ? '' : 'none';
+}
+
 function openPolicyGroupModal(id) {
     const g = id ? _findPolicyGroup(id) : null;
     currentEditingGroupId = g ? g.id : null;
@@ -8988,6 +9479,13 @@ function openPolicyGroupModal(id) {
     document.getElementById('pg-name').value = g ? g.name : '';
     document.getElementById('pg-type').value = g && POLICY_GROUP_TYPE_KEYS[g.type] ? g.type : 'leastPing';
     document.getElementById('pg-filter').value = g ? (g.filter || '') : '';
+    const expEl = document.getElementById('pg-expected');
+    const rttEl = document.getElementById('pg-maxrtt');
+    const tolEl = document.getElementById('pg-tolerance');
+    if (expEl) expEl.value = (g && g.expected) ? g.expected : 2;
+    if (rttEl) rttEl.value = (g && g.maxRTT) ? g.maxRTT : '600ms';
+    if (tolEl) tolEl.value = (g && typeof g.tolerance === 'number') ? g.tolerance : 0.1;
+    updatePolicyGroupTypeVisibility();
 
     // Which category the group itself is saved in (new groups only; an
     // existing one is relocated with "Move to category").
@@ -9039,6 +9537,13 @@ function savePolicyGroup() {
     const type = document.getElementById('pg-type').value;
     const source = document.getElementById('pg-category').value;
     const filter = document.getElementById('pg-filter').value.trim();
+    const expected = Math.max(1, parseInt(document.getElementById('pg-expected')?.value || '2', 10) || 2);
+    const maxRTT = (document.getElementById('pg-maxrtt')?.value || '600ms').trim() || '600ms';
+    const tolRaw = parseFloat(document.getElementById('pg-tolerance')?.value || '0.1');
+    const tolerance = (!isNaN(tolRaw) && tolRaw >= 0 && tolRaw <= 1) ? tolRaw : 0.1;
+    const pgObj = type === 'leastLoad'
+        ? { type, source, filter, expected, maxRTT, tolerance }
+        : { type, source, filter };
 
     if (!name) return showToast(t('toast_pg_name_required'), 'error');
     if (!POLICY_GROUP_TYPE_KEYS[type]) return;
@@ -9057,7 +9562,7 @@ function savePolicyGroup() {
         const node = g && profiles[g.container].nodes.find(n => n.id === g.id);
         if (!node) return;
         node.name = name;
-        node.pg = { type, source, filter };
+        node.pg = pgObj;
         activeAffected = activeConfig === `${g.container}:${g.id}`;
     } else {
         const dest = document.getElementById('pg-container').value || 'Manual';
@@ -9069,7 +9574,7 @@ function savePolicyGroup() {
         while (profiles[dest].nodes.some(n => n.id === id));
         profiles[dest].nodes.push({
             id, name, protocol: 'policygroup', address: '', port: '',
-            rawUri: 'pgroup://' + id, pg: { type, source, filter }
+            rawUri: 'pgroup://' + id, pg: pgObj
         });
         categoryExpandedState[dest] = true;
     }
@@ -9140,23 +9645,31 @@ function _migrateNodeIds() {
 }
 
 const AUTOCHECK_FILE = `${DATADIR}/autocheck_sublist.txt`;
+const AUTOCHECK_META_FILE = `${DATADIR}/autocheck_meta.tsv`;
 const PENDING_FILE = `${DATADIR}/pending_sublist.txt`;
+const PENDING_USERINFO_FILE = `${DATADIR}/pending_userinfo.txt`;
 
 // Tells service.sh which subscriptions to refresh in the background: "<url>#<category>" per line
 // (the category is whatever follows the LAST '#', so '#' inside a url is fine).
 function syncAutocheckList() {
     const lines = [];
+    const metaLines = [];
     Object.keys(profiles).forEach(cat => {
         const p = profiles[cat];
         if (!p || !p.url || p.autoupdate !== true) return;
         if (cat.indexOf('#') !== -1 || cat.indexOf('\n') !== -1) return;   // would break the line format
         if (!/^https?:\/\//i.test(p.url) || /[\r\n]/.test(p.url)) return;
         lines.push(`${p.url}#${cat}`);
+        const intervalSec = Math.max(3600, Math.round((Number(p.intervalHours) > 0 ? Number(p.intervalHours) : 6) * 3600));
+        const insecure = p.insecure ? '1' : '0';
+        const ua = String(p.userAgent || '').replace(/[\t\r\n]+/g, ' ').trim();
+        metaLines.push(`${cat}\t${intervalSec}\t${insecure}\t${ua}`);
     });
     if (lines.length === 0) {
-        execShell(`rm -f ${shQuote(AUTOCHECK_FILE)}`, () => {});
+        execShell(`rm -f ${shQuote(AUTOCHECK_FILE)} ${shQuote(AUTOCHECK_META_FILE)}`, () => {});
     } else {
         writeFileB64(AUTOCHECK_FILE, lines.join('\n') + '\n');
+        writeFileB64(AUTOCHECK_META_FILE, metaLines.join('\n') + '\n');
     }
 }
 
@@ -9165,6 +9678,7 @@ function syncAutocheckList() {
 // service's cache is dropped, which makes it push everything again at its next round.
 function importPendingSublist() {
     const f = shQuote(PENDING_FILE), w = shQuote(PENDING_FILE + '.processing');
+    const uf = shQuote(PENDING_USERINFO_FILE), uw = shQuote(PENDING_USERINFO_FILE + '.processing');
     execShell(`[ -f ${f} ] && mv -f ${f} ${w} && cat ${w}`, (out, _err, errno) => {
         if (errno !== 0 || !out) return;
         let updated = [];
@@ -9195,6 +9709,27 @@ function importPendingSublist() {
             console.error('[importPendingSublist]', e);
             execShell(`rm -rf ${shQuote(DATADIR + '/sublist_cache')} ${w}`, () => {});
         }
+    });
+    execShell(`[ -f ${uf} ] && mv -f ${uf} ${uw} && cat ${uw}`, (uout, _uerr, uerrno) => {
+        if (uerrno !== 0 || !uout) return;
+        let changed = false;
+        uout.split('\n').forEach(line => {
+            const idx = line.indexOf(':');
+            if (idx <= 0) return;
+            const cat = line.slice(0, idx).trim();
+            const hdr = line.slice(idx + 1).trim();
+            if (!profiles[cat] || !hdr) return;
+            const parsed = parseSubUserinfo(hdr);
+            if (parsed) {
+                profiles[cat].userinfo = parsed;
+                changed = true;
+            }
+        });
+        if (changed) {
+            saveProfiles();
+            renderProfiles();
+        }
+        execShell(`rm -f ${uw}`, () => {});
     });
 }
 

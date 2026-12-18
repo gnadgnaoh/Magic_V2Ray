@@ -24,6 +24,11 @@ static pid_t g_xray;
 enum { ENG_TUN = 0, ENG_BPF = 1, ENG_TPROXY = 2 };
 static int g_active_eng = ENG_TUN;
 static int g_active_tp_port;
+static int64_t g_last_start_ms;
+static int g_crash_count;
+static int64_t g_crash_win_start_ms;
+static volatile bool g_stop_req;
+static volatile bool g_crash_giveup;
 
 static void bin(char *out, size_t n, const char *name) { snprintf(out, n, "%s/bin/%s", g_moddir, name); }
 
@@ -66,6 +71,60 @@ static void xray_exited(pid_t pid, int st)
     else log_msg("xray pid %d exited (%s %d)", (int)pid, WIFSIGNALED(st) ? "signal" : "status",
                  WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st));
     notify_app_state();                            /* covers a crash; our own kills are merged / ignored by the app */
+    if (!g_stop_req && pid == g_xray) {
+        control_submit("crash_recover");
+    }
+}
+
+bool xray_crash_gave_up(void) { return g_crash_giveup; }
+
+int crash_recover_run(void)
+{
+    pthread_mutex_lock(&g_lock);
+    if (g_stop_req || proc_running("xray") || !proc_crashed("xray")) {
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    int64_t now = u_mono_ms();
+    if (g_last_start_ms > 0 && (now - g_last_start_ms) >= 60000) {
+        g_crash_count = 0;
+        g_crash_win_start_ms = now;
+    }
+    if (g_crash_win_start_ms == 0 || (now - g_crash_win_start_ms) > 300000) {
+        g_crash_count = 0;
+        g_crash_win_start_ms = now;
+    }
+    g_crash_count++;
+    if (g_crash_count > 5) {
+        log_msg("xray crashed %d times within 5 min; giving up and clearing routing rules", g_crash_count);
+        apps_monitor_stop();
+        clear_routing_rules();
+        sysdns_detach(true);
+        unlink(PIDFILE);
+        g_xray = 0;
+        g_crash_giveup = true;
+        pthread_mutex_unlock(&g_lock);
+        notify_app_state();
+        return -1;
+    }
+    int delay_s = 1 << g_crash_count;
+    if (delay_s > 32) delay_s = 32;
+    log_msg("xray crashed (attempt %d/5), restarting in %ds", g_crash_count, delay_s);
+    pthread_mutex_unlock(&g_lock);
+
+    for (int i = 0; i < delay_s * 10; i++) {
+        if (g_stop_req || proc_running("xray")) return 0;
+        u_msleep(100);
+    }
+
+    pthread_mutex_lock(&g_lock);
+    if (g_stop_req || proc_running("xray")) {
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    int r = restart_xray();
+    pthread_mutex_unlock(&g_lock);
+    return r;
 }
 
 /* SIGKILL is asynchronous: kill() returns before the process is gone, and a non-persistent
@@ -446,6 +505,8 @@ static void enabled_set(bool on)
 
 int start_xray(void)
 {
+    g_stop_req = false;
+    g_crash_giveup = false;
     if (proc_running("xray")) { log_msg("xray already running (pid %d)", (int)g_xray); return 0; }
     if (!config_ok()) { log_msg("refusing to start: %s missing or empty", CONFIG_NAME); return -1; }
     xlog_flush();
@@ -485,6 +546,7 @@ int start_xray(void)
     }
     g_active_eng = eng;
     g_active_tp_port = tp_port;
+    g_last_start_ms = u_mono_ms();
     /* upstream setting is saved with settings that force a full restart and
      * the monitor only reacts to route events: re-pin the uid rule here */
     refresh_uid_rule();
@@ -496,6 +558,10 @@ int start_xray(void)
 
 int stop_xray(void)
 {
+    g_stop_req = true;
+    g_crash_giveup = false;
+    g_crash_count = 0;
+    g_crash_win_start_ms = 0;
     apps_monitor_stop();
     clear_routing_rules();
     kill_tracked_xray();
@@ -517,6 +583,8 @@ int stop_xray(void)
  * firewall/policy routing (only the tun device is recreated). */
 int restart_xray(void)
 {
+    g_stop_req = false;
+    g_crash_giveup = false;
     if (!config_ok()) { log_msg("refusing to reload: %s missing or empty", CONFIG_NAME); return -1; }
     char token[33];
     int tp_port = 0;
@@ -560,6 +628,7 @@ int restart_xray(void)
         root_direct_window(false);
     } else if (!bpf_running_with(token)) rc = apply_routing_rules() ? -1 : 0;
     if (rc < 0) return -1;
+    g_last_start_ms = u_mono_ms();
     enabled_set(true);
     return 0;
 }

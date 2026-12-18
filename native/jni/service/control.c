@@ -72,7 +72,7 @@ static void reply_send(const char *path, const out_t *o)
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && errno == EAGAIN) {
             struct pollfd p = { fd, POLLOUT, 0 };
-            if (poll(&p, 1, 2000) <= 0) break;       /* client stalled */
+            if (poll(&p, 1, 250) <= 0) break;        /* client stalled */
             continue;
         }
         break;                                       /* EPIPE */
@@ -92,14 +92,15 @@ static bool config_present(void)
 static void verb_status(out_t *o)
 {
     if (proc_running("xray")) { o->rc = 0; OUT(o, "running"); }
-    else if (proc_crashed("xray")) { o->rc = 2; OUT(o, "crashed"); }   /* exited without being asked to */
+    else if (proc_crashed("xray") || xray_crash_gave_up()) { o->rc = 2; OUT(o, "crashed"); }   /* exited without being asked to */
     else { o->rc = 1; OUT(o, "stopped"); }
 }
 
 /* log_dump / log_flush are answered by the reader thread too: reading the log must work while a long start / restart job runs */
 static bool is_fast(const char *v)
 {
-    return !strcmp(v, "status") || !strcmp(v, "latency_heartbeat") || !strcmp(v, "log_flush") || !strncmp(v, "log_dump ", 9);
+    return !strcmp(v, "status") || !strcmp(v, "latency_heartbeat") || !strcmp(v, "log_flush")
+        || !strncmp(v, "log_dump ", 9) || !strncmp(v, "log_dump_since ", 15);
 }
 
 static void do_fast(const char *c, out_t *o)
@@ -112,6 +113,16 @@ static void do_fast(const char *c, out_t *o)
         char p[96]; snprintf(p, sizeof p, RUN_DIR "/xlog.%d", pid);
         int r = xlog_dump(p, n);
         if (r < 0) { o->rc = 1; ERR(o, "log_dump: %s", strerror(-r)); }   /* no "ok": the client (log_read) prints the reply's stdout before the dump, it would head every log */
+        return;
+    }
+    if (!strncmp(c, "log_dump_since ", 15)) {
+        unsigned long long epoch = 0, seq = 0; unsigned long n = 0; int pid = 0;
+        if (sscanf(c + 15, "%llu:%llu %lu %d", &epoch, &seq, &n, &pid) != 4 || n > 100000 || pid <= 0) {
+            o->rc = 1; ERR(o, "bad log_dump_since"); return;
+        }
+        char p[96]; snprintf(p, sizeof p, RUN_DIR "/xlog.%d", pid);
+        int r = xlog_dump_since(p, (uint64_t)epoch, (uint64_t)seq, n);
+        if (r < 0) { o->rc = 1; ERR(o, "log_dump_since: %s", strerror(-r)); }
         return;
     }
     /* refreshed by the UI while its Latency tab is open */
@@ -155,6 +166,7 @@ static void do_job(const char *c, out_t *o)
     }
     if (!strcmp(c, "webui_rules")) { LOCKED(if (proc_running("xray")) webui_rules_sync()); return; }
     if (!strcmp(c, "dns_refresh")) { dns_refresh_run(); return; }
+    if (!strcmp(c, "crash_recover")) { crash_recover_run(); return; }
     if (!strcmp(c, "start_monitor")) { iface_monitor_start(); return; }
     if (!strcmp(c, "stop_monitor")) { iface_monitor_stop(); return; }
     if (!strcmp(c, "start_monitor_apps")) { apps_monitor_start(); return; }
@@ -220,9 +232,25 @@ static void *executor(void *arg)
     }
 }
 
+static bool is_coalescible(const char *v)
+{
+    return !strcmp(v, "traffic_poll") || !strcmp(v, "traffic_readonly") ||
+           !strcmp(v, "dns_refresh") || !strcmp(v, "webui_rules") ||
+           !strcmp(v, "reapply") || !strcmp(v, "crash_recover");
+}
+
 static bool enqueue(const char *verb, const char *reply)
 {
     pthread_mutex_lock(&g_qm);
+    if ((!reply || !*reply) && is_coalescible(verb)) {
+        for (int i = 0; i < g_qlen; i++) {
+            const job_t *ex = &g_q[(g_qhead + i) % QCAP];
+            if (!ex->reply[0] && !strcmp(ex->verb, verb)) {
+                pthread_mutex_unlock(&g_qm);
+                return true;
+            }
+        }
+    }
     bool ok = g_qlen < QCAP;
     if (ok) {
         job_t *j = &g_q[(g_qhead + g_qlen++) % QCAP];

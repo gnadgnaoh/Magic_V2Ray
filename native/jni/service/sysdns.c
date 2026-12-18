@@ -37,6 +37,8 @@ static pid_t g_app_pid = -1;
 static int g_app_in = -1;
 static int g_app_out = -1;
 static int64_t g_last_spawn_ms = 0;
+static pthread_mutex_t g_app_mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned g_ctrl_seq = 1;
 
 static void close_fd(int *fd)
 {
@@ -189,29 +191,51 @@ static bool read_line_poll(int fd, int stop_fd, int timeout_ms, char *out, size_
     return true;
 }
 
-static bool query_app_process(int stop_fd, const char *req, char *reply, size_t cap)
+static bool query_app_process(int stop_fd, const char *req, int min_timeout_ms, char *reply, size_t cap)
 {
-    char line[300];
+    char line[768];
     int req_len = snprintf(line, sizeof line, "%s\n", req);
     if (req_len <= 1 || req_len >= (int)sizeof line) return false;
 
+    pthread_mutex_lock(&g_app_mu);
     for (int attempt = 0; attempt < 2; attempt++) {
         bool fresh = false;
-        if (!ensure_app_process(&fresh)) return false;
+        if (!ensure_app_process(&fresh)) { pthread_mutex_unlock(&g_app_mu); return false; }
         int timeout = fresh ? SYSDNS_SPAWN_TIMEOUT : SYSDNS_QUERY_TIMEOUT;
+        if (min_timeout_ms > timeout) timeout = min_timeout_ms;
         if (write_all(g_app_in, line, (size_t)req_len, stop_fd, 1000) &&
             read_line_poll(g_app_out, stop_fd, timeout, reply, cap)) {
+            pthread_mutex_unlock(&g_app_mu);
             return true;
         }
         if (stop_fd >= 0) {
             struct pollfd sp = { stop_fd, POLLIN, 0 };
-            if (poll(&sp, 1, 0) > 0) return false;
+            if (poll(&sp, 1, 0) > 0) { pthread_mutex_unlock(&g_app_mu); return false; }
         }
         log_msg("sysdns: app_process helper did not answer, restarting");
         stop_app_process();
         if (attempt == 0) g_last_spawn_ms = 0;  /* allow one immediate respawn */
     }
+    pthread_mutex_unlock(&g_app_mu);
     return false;
+}
+
+bool sysdns_refresh_via_pipe(const char *cfg_path, const char *helper_path, char *res, size_t cap)
+{
+    if (!cfg_path || !helper_path || !res || cap == 0) return false;
+    res[0] = 0;
+    char req[700], reply[512];
+    pthread_mutex_lock(&g_app_mu);
+    unsigned seq = g_ctrl_seq++;
+    pthread_mutex_unlock(&g_app_mu);
+    int n = snprintf(req, sizeof req, "refresh r%u %s\t%s", seq, cfg_path, helper_path);
+    if (n <= 0 || n >= (int)sizeof req) return false;
+    if (!query_app_process(-1, req, 20000, reply, sizeof reply)) return false;
+    char prefix[32];
+    int plen = snprintf(prefix, sizeof prefix, "r%u ok ", seq);
+    if (plen <= 0 || strncmp(reply, prefix, (size_t)plen) != 0) return false;
+    snprintf(res, cap, "%s", reply + plen);
+    return true;
 }
 
 static void extract_seq(const char *req, char *seq, size_t cap)
@@ -256,7 +280,7 @@ static void *sysdns_loop(void *arg)
                 u_trim(req);
                 if (!req[0]) continue;
                 char reply[1024], msg[1040];
-                if (!query_app_process(g_stop_fd, req, reply, sizeof reply)) {
+                if (!query_app_process(g_stop_fd, req, 0, reply, sizeof reply)) {
                     char seq[32];
                     extract_seq(req, seq, sizeof seq);
                     snprintf(reply, sizeof reply, "%s err sysdns unavailable", seq);
@@ -306,7 +330,9 @@ void sysdns_detach(bool stop_app)
     close_fd(&g_stop_fd);
     close_fd(&g_xray_fd);
     if (stop_app) {
+        pthread_mutex_lock(&g_app_mu);
         g_last_spawn_ms = 0;
         stop_app_process();
+        pthread_mutex_unlock(&g_app_mu);
     }
 }

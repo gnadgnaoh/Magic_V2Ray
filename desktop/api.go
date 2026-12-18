@@ -257,7 +257,20 @@ func routes(mux *http.ServeMux) {
 		}
 		defer func() { c.Process.Kill(); c.Wait() }()
 		wait := time.Duration(max(1000, min(30000, num(b, "waitMs")))) * time.Millisecond
-		ok(w, map[string]any{"out": waitObservatory(r.Context(), parsed.API.Listen, wait)})
+		var tags []string
+		if rawTags, hasTags := b["tags"].([]any); hasTags {
+			for _, t := range rawTags {
+				if ts, ok := t.(string); ok && ts != "" {
+					tags = append(tags, ts)
+				}
+			}
+		}
+		out, results := waitObservatoryTags(r.Context(), parsed.API.Listen, wait, tags)
+		resp := map[string]any{"out": out}
+		if len(tags) > 0 {
+			resp["results"] = results
+		}
+		ok(w, resp)
 	})
 
 	// The latency tab measures through /api/http; this only feeds its interface addresses.

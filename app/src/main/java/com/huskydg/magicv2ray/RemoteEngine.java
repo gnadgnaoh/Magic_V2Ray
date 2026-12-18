@@ -151,6 +151,11 @@ interface RemoteEngine {
         return new Result(501, "", "node probes need root mode");
     }
 
+    /** Multi-tag variant of {@link #probeObs(int, String, int)}. */
+    default Result probeObs(int slot, String configJson, int waitMs, java.util.List<String> tags) {
+        return probeObs(slot, configJson, waitMs);
+    }
+
     default void probeStop(String handle) {
     }
 

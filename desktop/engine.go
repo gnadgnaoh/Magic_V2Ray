@@ -66,22 +66,25 @@ func (e *engine) status() string { e.mu.Lock(); defer e.mu.Unlock(); return e.st
 
 func (e *engine) start() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if e.state == "running" {
+		e.mu.Unlock()
 		return nil
 	}
 	cfg, err := buildRunConfig()
 	if err != nil {
+		e.mu.Unlock()
 		return err
 	}
 	e.iface = physicalIface()
 	c := xrayCmd(cfg)
 	c.Stdout, c.Stderr = &e.log, &e.log
 	if err := c.Start(); err != nil {
+		e.mu.Unlock()
 		return err
 	}
 	done := make(chan struct{})
 	e.cmd, e.done, e.state = c, done, "running"
+	e.mu.Unlock()
 	go func() {
 		c.Wait()
 		e.mu.Lock()
@@ -93,9 +96,13 @@ func (e *engine) start() error {
 	}()
 	select { // catch a config or permission error right away
 	case <-done:
-		e.state = "crashed"
+		e.mu.Lock()
+		if e.cmd == c {
+			e.state = "crashed"
+		}
+		e.mu.Unlock()
 		return errors.New("xray exited, see the Xray log")
-	case <-time.After(700 * time.Millisecond):
+	case <-time.After(350 * time.Millisecond):
 		return nil
 	}
 }

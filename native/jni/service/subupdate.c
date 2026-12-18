@@ -17,17 +17,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #define SUB_LIST        DATADIR "/autocheck_sublist.txt"
+#define SUB_META        DATADIR "/autocheck_meta.tsv"
 #define SUB_CACHE       DATADIR "/sublist_cache"
 #define SUB_PENDING     DATADIR "/pending_sublist.txt"
+#define SUB_USERINFO    DATADIR "/pending_userinfo.txt"
 #define SUB_TMP         DATADIR "/.sublist.tmp"
-#define SUB_INTERVAL_S  3600
+#define SUB_LOOP_SLEEP_S 300
+#define SUB_DEFAULT_INT_S 21600
 #define SUB_FIRST_DELAY_S 90               /* let the network come up after boot */
-#define SUB_UA          "v2rayNG/2.2.3"
+#define SUB_UA          "MagicV2Ray/7.1.2 (v2rayNG/2.0.18)"
 #define SUB_MAX_BODY    (16u << 20)
 #define SUB_CURL_TIMEOUT 40
 
@@ -128,17 +132,20 @@ static char *slurp(const char *path, size_t cap, size_t *len)
 
 static int write_file(const char *path, const void *d, size_t n, mode_t mode)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    char tmp[420];
+    snprintf(tmp, sizeof tmp, "%s.tmp.%d", path, (int)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
     if (fd < 0) return -1;
     const char *p = d;
     while (n) {
         ssize_t r = write(fd, p, n);
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) { close(fd); return -1; }
+        if (r <= 0) { close(fd); unlink(tmp); return -1; }
         p += r; n -= (size_t)r;
     }
     fchmod(fd, mode);
     close(fd);
+    if (rename(tmp, path) != 0) { unlink(tmp); return -1; }
     return 0;
 }
 
@@ -170,10 +177,21 @@ static bool is_uri_line(const char *s, size_t n)
 }
 
 /* The node uris of a subscription body, one per line (each ending in '\n'), as a malloc'd buffer.
- * Handles a plain list and base64 (standard or url-safe, padded or not). *out_len = 0 when none found. */
+ * Handles a plain list, JSON ({ or [), and base64 (standard or url-safe, padded or not). *out_len = 0 when none found. */
 static char *sub_nodes(const char *body, size_t n, size_t *out_len)
 {
     *out_len = 0;
+    /* JSON subscription (SIP008, sing-box, Xray JSON array): pass through as-is for WebUI extractUrisFromSubscription */
+    size_t lead = 0;
+    while (lead < n && (body[lead] == ' ' || body[lead] == '\t' || body[lead] == '\r' || body[lead] == '\n')) lead++;
+    if (lead < n && (body[lead] == '{' || body[lead] == '[')) {
+        char *res = malloc(n + 1);
+        if (!res) return NULL;
+        memcpy(res, body, n);
+        res[n] = 0;
+        *out_len = n;
+        return res;
+    }
     char *text = NULL;
     size_t tn = 0;
     bool plain = false;
@@ -225,12 +243,13 @@ static const char *capath(void)
 }
 
 /* One curl run (our own applet). 0 = ok with a non-empty file. Killed when the worker is asked to stop. */
-static int curl_once(const char *url, const char *outfile, bool via_socks, int stop_fd)
+static int curl_once(const char *url, const char *outfile, const char *hdrfile,
+                     const char *ua, bool insecure, bool via_socks, int stop_fd)
 {
     char socks[64];
     snprintf(socks, sizeof socks, "%s:%d", TUN_ADDR, TUN_PORT);
     const char *ca = capath();
-    char *argv[24]; int a = 0;
+    char *argv[28]; int a = 0;
     argv[a++] = g_self; argv[a++] = "curl";
     if (via_socks) {
         argv[a++] = "--socks5-hostname"; argv[a++] = socks; 
@@ -238,18 +257,21 @@ static int curl_once(const char *url, const char *outfile, bool via_socks, int s
         argv[a++] = "--doh-url"; argv[a++] = "https://1.1.1.1/dns-query"; 
     }
     if (ca) { argv[a++] = "--capath"; argv[a++] = (char *)ca; }
+    if (insecure) { argv[a++] = "-k"; }
     argv[a++] = "-sSL"; argv[a++] = "-f";
     argv[a++] = "--max-redirs"; argv[a++] = "3";
     argv[a++] = "--max-time"; argv[a++] = "40";
     argv[a++] = "--max-filesize"; argv[a++] = "16777216";
-    argv[a++] = "-A"; argv[a++] = SUB_UA;
+    argv[a++] = "-A"; argv[a++] = (char *)(ua && *ua ? ua : SUB_UA);
     argv[a++] = "--proto"; argv[a++] = "=http,https";
     argv[a++] = "--proto-redir"; argv[a++] = "=http,https";
+    if (hdrfile) { argv[a++] = "-D"; argv[a++] = (char *)hdrfile; }
     argv[a++] = "-o"; argv[a++] = (char *)outfile;
     argv[a++] = "--"; argv[a++] = (char *)url;
     argv[a] = NULL;
 
     unlink(outfile);
+    if (hdrfile) unlink(hdrfile);
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
@@ -268,6 +290,7 @@ static int curl_once(const char *url, const char *outfile, bool via_socks, int s
             kill(pid, SIGKILL);
             while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
             unlink(outfile);
+            if (hdrfile) unlink(hdrfile);
             return -1;
         }
         waited_ms += 200;
@@ -275,16 +298,18 @@ static int curl_once(const char *url, const char *outfile, bool via_socks, int s
     struct stat sb;
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || stat(outfile, &sb) < 0 || sb.st_size <= 0) {
         unlink(outfile);
+        if (hdrfile) unlink(hdrfile);
         return -1;
     }
     return 0;
 }
 
 /* direct first, then through xray's SOCKS5 inbound */
-static int sub_download(const char *url, const char *outfile, int stop_fd)
+static int sub_download(const char *url, const char *outfile, const char *hdrfile,
+                        const char *ua, bool insecure, int stop_fd)
 {
     for (int via = 0; via < 2; via++) {
-        if (curl_once(url, outfile, via == 1, stop_fd) == 0) return 0;
+        if (curl_once(url, outfile, hdrfile, ua, insecure, via == 1, stop_fd) == 0) return 0;
         if (worker_wait(stop_fd, 0)) return -1;
     }
     return -1;
@@ -343,11 +368,124 @@ static void clear_dirty(void)
     closedir(d);
 }
 
+static bool has_active_network(void)
+{
+#ifdef MV_SUBUPDATE_TEST
+    return true;
+#else
+    FILE *f = fopen("/proc/net/route", "r");
+    if (f) {
+        char line[256];
+        bool ok = false;
+        while (fgets(line, sizeof line, f)) {
+            char iface[64] = ""; unsigned long dest = 1;
+            if (sscanf(line, "%63s %lx", iface, &dest) == 2 && strcmp(iface, "lo") != 0 && dest == 0) {
+                ok = true;
+                break;
+            }
+        }
+        fclose(f);
+        if (ok) return true;
+    }
+    f = fopen("/proc/net/ipv6_route", "r");
+    if (f) {
+        char line[256];
+        bool ok = false;
+        while (fgets(line, sizeof line, f)) {
+            if (strncmp(line, "00000000000000000000000000000000 00 ", 36) == 0 && !strstr(line, " lo\n")) {
+                ok = true;
+                break;
+            }
+        }
+        fclose(f);
+        if (ok) return true;
+    }
+    return false;
+#endif
+}
+
+typedef struct { long interval_s; bool insecure; char ua[128]; } sub_meta_t;
+
+static void load_sub_meta(const char *meta_buf, const char *cat, sub_meta_t *out)
+{
+    out->interval_s = SUB_DEFAULT_INT_S;
+    out->insecure = false;
+    out->ua[0] = 0;
+    if (!meta_buf || !cat) return;
+    size_t cl = strlen(cat);
+    const char *p = meta_buf;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len > cl + 1 && !strncmp(p, cat, cl) && p[cl] == '\t') {
+            char line[384];
+            size_t cp = len < sizeof line - 1 ? len : sizeof line - 1;
+            memcpy(line, p, cp);
+            line[cp] = 0;
+            char *t1 = strchr(line + cl + 1, '\t');
+            if (t1) {
+                *t1 = 0;
+                long iv = atol(line + cl + 1);
+                if (iv >= 300) out->interval_s = iv;
+                char *t2 = strchr(t1 + 1, '\t');
+                if (t2) {
+                    *t2 = 0;
+                    out->insecure = atoi(t1 + 1) != 0;
+                    snprintf(out->ua, sizeof out->ua, "%s", t2 + 1);
+                    u_trim(out->ua);
+                }
+            }
+            break;
+        }
+        p = nl ? nl + 1 : p + len;
+    }
+}
+
+static void save_userinfo_hdr(const char *cat, const char *hdrfile)
+{
+    size_t hl = 0;
+    char *hdr = slurp(hdrfile, 32768, &hl);
+    if (!hdr) return;
+    char *val = NULL;
+    char *save = NULL;
+    for (char *l = strtok_r(hdr, "\r\n", &save); l; l = strtok_r(NULL, "\r\n", &save)) {
+        if (!strncasecmp(l, "subscription-userinfo:", 22)) {
+            val = l + 22;
+            while (*val == ' ' || *val == '\t') val++;
+            break;
+        }
+    }
+    if (val && *val) {
+        size_t existing_len = 0;
+        char *existing = slurp(SUB_USERINFO, 65536, &existing_len);
+        size_t cap = (existing ? existing_len : 0) + strlen(cat) + strlen(val) + 16;
+        char *buf = malloc(cap);
+        if (buf) {
+            size_t out_n = 0;
+            if (existing) {
+                char *es = NULL;
+                size_t cl = strlen(cat);
+                for (char *el = strtok_r(existing, "\n", &es); el; el = strtok_r(NULL, "\n", &es)) {
+                    if (!strncmp(el, cat, cl) && el[cl] == ':') continue;
+                    out_n += (size_t)snprintf(buf + out_n, cap - out_n, "%s\n", el);
+                }
+            }
+            out_n += (size_t)snprintf(buf + out_n, cap - out_n, "%s:%s\n", cat, val);
+            write_file(SUB_USERINFO, buf, out_n, 0600);
+            free(buf);
+        }
+        free(existing);
+    }
+    free(hdr);
+}
+
 static void sub_update_all(int stop_fd)
 {
+    if (!has_active_network()) return;
     size_t ln = 0;
     char *list = slurp(SUB_LIST, 1 << 20, &ln);
     if (!list) return;                            /* no subscriptions registered */
+    char *meta = slurp(SUB_META, 256 * 1024, NULL);
     u_mkdir_p(SUB_CACHE, 0700);
     /* No pending file => the WebUI took the previous one, nothing is waiting any more. */
     if (!u_exists(SUB_PENDING)) clear_dirty();
@@ -366,11 +504,29 @@ static void sub_update_all(int stop_fd)
         *hash = 0;
         const char *url = entry, *cat = hash + 1;
         if (strncmp(url, "http", 4) != 0 || !*cat || strchr(cat, ':')) continue;   /* ':' separates category and payload */
+
+        sub_meta_t sm;
+        load_sub_meta(meta, cat, &sm);
+#ifndef MV_SUBUPDATE_TEST
+        char ts_path[400], ts_buf[32] = "";
+        snprintf(ts_path, sizeof ts_path, SUB_CACHE "/%s.ts", key);
+        if (u_read(ts_path, ts_buf, sizeof ts_buf - 1) > 0) {
+            long last_ts = atol(ts_buf);
+            if (last_ts > 0 && (u_now_s() - last_ts) < sm.interval_s) continue;
+        }
+#endif
         n++;
 
-        if (sub_download(url, SUB_TMP ".body", stop_fd) != 0) {
+        if (sub_download(url, SUB_TMP ".body", SUB_TMP ".hdr", sm.ua, sm.insecure, stop_fd) != 0) {
             fail++; log_msg("sublist: download failed for '%s'", cat); continue;
         }
+        save_userinfo_hdr(cat, SUB_TMP ".hdr");
+        unlink(SUB_TMP ".hdr");
+#ifndef MV_SUBUPDATE_TEST
+        char ts_str[32];
+        int tsn = snprintf(ts_str, sizeof ts_str, "%ld\n", u_now_s());
+        if (tsn > 0) write_file(ts_path, ts_str, (size_t)tsn, 0600);
+#endif
         size_t bn = 0;
         char *body = slurp(SUB_TMP ".body", SUB_MAX_BODY, &bn);
         unlink(SUB_TMP ".body");
@@ -404,6 +560,7 @@ static void sub_update_all(int stop_fd)
         }
         free(b64);
     }
+    free(meta);
     free(list);
     if (worker_wait(stop_fd, 0)) return;
     /* Rebuild pending from every dirty entry (also the ones the WebUI has not taken yet). */
@@ -416,7 +573,7 @@ static void sub_loop(int stop_fd)
     if (worker_wait(stop_fd, SUB_FIRST_DELAY_S * 1000)) return;
     for (;;) {
         sub_update_all(stop_fd);
-        if (worker_wait(stop_fd, SUB_INTERVAL_S * 1000)) return;
+        if (worker_wait(stop_fd, SUB_LOOP_SLEEP_S * 1000)) return;
     }
 }
 

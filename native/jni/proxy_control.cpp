@@ -255,6 +255,44 @@ int log_read(int argc, char* argv[]) {
     return rc;
 }
 
+int log_read_since(int argc, char* argv[]) {
+    if (argc < 4) {
+        fprintf(stderr, "Usage: %s log_read_since <epoch:seq> <lines>\n", argv[0]);
+        return 2;
+    }
+    unsigned long long epoch = 0, seq = 0;
+    if (sscanf(argv[2], "%llu:%llu", &epoch, &seq) != 2) {
+        fprintf(stderr, "Usage: %s log_read_since <epoch:seq> <lines>\n", argv[0]);
+        return 2;
+    }
+    char* end = nullptr;
+    long n = strtol(argv[3], &end, 10);
+    if (!end || *end || n < 0 || n > 100000) {
+        fprintf(stderr, "Usage: %s log_read_since <epoch:seq> <lines>\n", argv[0]);
+        return 2;
+    }
+    const std::string dump = std::string(kRunDir) + "/xlog." + std::to_string(getpid());
+    int rc = talk("log_dump_since " + std::to_string(epoch) + ":" + std::to_string(seq) + " " + std::to_string(n) + " " + std::to_string(getpid()));
+    if (rc == 0) {
+        int in = open(dump.c_str(), O_RDONLY | O_CLOEXEC);
+        if (in < 0) { plog("log_read_since: %s", strerror(errno)); rc = 1; }
+        else {
+            char buf[16384];
+            ssize_t r;
+            while ((r = read(in, buf, sizeof buf)) > 0)
+                for (ssize_t off = 0; off < r; ) {
+                    ssize_t w = write(STDOUT_FILENO, buf + off, static_cast<size_t>(r - off));
+                    if (w < 0 && errno == EINTR) continue;
+                    if (w <= 0) { rc = 1; r = 0; break; }
+                    off += w;
+                }
+            close(in);
+        }
+    }
+    unlink(dump.c_str());
+    return rc;
+}
+
 }  // namespace
 
 int run_proxy_control(int argc, char* argv[]) {
@@ -262,6 +300,7 @@ int run_proxy_control(int argc, char* argv[]) {
     open_log();
     g_debug = read_debug();
     if (argc >= 2 && !strcmp(argv[1], "log_read")) return log_read(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "log_read_since")) return log_read_since(argc, argv);
     std::string argverb;
     if (argc >= 2 && build_arg_verb(argc, argv, &argverb)) return talk(argverb);
     if (argc < 2 || !known_verb(argv[1])) {

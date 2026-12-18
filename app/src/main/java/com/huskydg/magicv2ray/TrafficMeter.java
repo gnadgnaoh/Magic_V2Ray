@@ -6,6 +6,7 @@ import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.TrafficStats;
+import android.os.PowerManager;
 
 import java.io.BufferedReader;
 import java.io.FileReader;
@@ -31,8 +32,9 @@ final class TrafficMeter {
     static final String ROOT_IFACE = "xraytun0";
     static final Pattern IFACE_RE = Pattern.compile("^[A-Za-z0-9_.:-]{1,15}$");
 
-    private static final long PERIOD_MS = 1000;
+    private static final long PERIOD_MS = 2500;
     private static final int ROOT_CAT_EVERY = 2;
+    private static final int XRAY_UID = 999909999;
 
     private static ScheduledExecutorService exec;
     private static Context app;
@@ -41,8 +43,11 @@ final class TrafficMeter {
 
     // sampler state, touched only by the executor thread
     private static String lastIface = "";
+    private static String lastPosted = "";
     private static long prevT, prevTx = -1, prevRx = -1, baseTx, baseRx;
     private static long tick;
+    private static int rootCatSkipTicks;
+    private static int rootCatFailStreak;
     private static boolean rootCatOnly;
 
     private TrafficMeter() {
@@ -85,9 +90,12 @@ final class TrafficMeter {
         line = "";
         totals = "";
         lastIface = "";
+        lastPosted = "";
         prevT = 0;
         prevTx = prevRx = -1;
         tick = 0;
+        rootCatSkipTicks = 0;
+        rootCatFailStreak = 0;
         rootCatOnly = false;
     }
 
@@ -96,6 +104,9 @@ final class TrafficMeter {
     private static void sample() {
         try {
             Context c = app;
+            if (c == null) return;
+            PowerManager pm = (PowerManager) c.getSystemService(Context.POWER_SERVICE);
+            if (pm != null && !pm.isInteractive()) return;
             final boolean nonRoot = RunMode.isNonRoot(c);
             final String iface = nonRoot ? vpnInterfaceName(c) : ROOT_IFACE;
             if (iface == null) {                         // no VPN network yet / any more
@@ -106,7 +117,18 @@ final class TrafficMeter {
             if (v == null && !nonRoot) {
                 rootCatOnly = true;                      // the app cannot read it itself: ask root
                 if (tick++ % ROOT_CAT_EVERY != 0) return;
+                if (rootCatSkipTicks > 0) {
+                    rootCatSkipTicks--;
+                    return;
+                }
                 v = rootCat(c, iface);
+                if (v == null) {
+                    rootCatFailStreak = Math.min(rootCatFailStreak + 1, 3);
+                    rootCatSkipTicks = 1 << rootCatFailStreak;
+                } else {
+                    rootCatFailStreak = 0;
+                    rootCatSkipTicks = 0;
+                }
             }
             final long now = System.nanoTime() / 1_000_000L;
             if (v == null) {
@@ -135,9 +157,15 @@ final class TrafficMeter {
             prevT = now;
             prevTx = v[0];
             prevRx = v[1];
-            line = "↑ " + rate(up) + "   ↓ " + rate(down);
-            totals = "Σ ↑ " + bytes(v[0] - baseTx) + "   ↓ " + bytes(v[1] - baseRx);
-            ProxyNotifier.repost(c);
+            final String nextLine = "↑ " + rate(up) + "   ↓ " + rate(down);
+            final String nextTotals = "Σ ↑ " + bytes(v[0] - baseTx) + "   ↓ " + bytes(v[1] - baseRx);
+            line = nextLine;
+            totals = nextTotals;
+            String sig = nextLine + "\n" + nextTotals;
+            if (!sig.equals(lastPosted)) {
+                lastPosted = sig;
+                ProxyNotifier.repost(c);
+            }
         } catch (RuntimeException ignored) {
         }
     }
@@ -148,16 +176,20 @@ final class TrafficMeter {
         if (!line.isEmpty()) {
             line = "";
             totals = "";
+            lastPosted = "";
             ProxyNotifier.repost(app);
         }
     }
 
-    /** {tx, rx} through TrafficStats, then sysfs; null when neither works. */
+    /** {tx, rx} through TrafficStats, then sysfs, then xray UID stats; null when neither works. */
     private static long[] counters(String iface) {
         long tx = ifaceStat(iface, true), rx = ifaceStat(iface, false);
         if (tx >= 0 && rx >= 0) return new long[]{tx, rx};
         tx = sysfsStat(iface, "tx_bytes");
         rx = sysfsStat(iface, "rx_bytes");
+        if (tx >= 0 && rx >= 0) return new long[]{tx, rx};
+        tx = TrafficStats.getUidTxBytes(XRAY_UID);
+        rx = TrafficStats.getUidRxBytes(XRAY_UID);
         return tx >= 0 && rx >= 0 ? new long[]{tx, rx} : null;
     }
 
@@ -165,7 +197,7 @@ final class TrafficMeter {
         if (!IFACE_RE.matcher(iface).matches()) return null;
         RootShell.init(c);
         String base = "/sys/class/net/" + iface + "/statistics";
-        RootShell.Result r = RootShell.run("cat " + base + "/tx_bytes " + base + "/rx_bytes 2>/dev/null", 5_000);
+        RootShell.Result r = RootShell.run("[ -d " + base + " ] && cat " + base + "/tx_bytes " + base + "/rx_bytes 2>/dev/null", 5_000);
         if (r == null || !r.ok()) return null;
         String[] p = r.out.trim().split("\\s+");
         if (p.length < 2) return null;

@@ -75,6 +75,8 @@ final class LogExporter {
     private static final String[] SECRET_KEYS = {
             "id", "uuid", "password", "pass", "privatekey", "secretkey", "psk", "auth",
             "seed", "shortid", "token", "secret"};
+    private static final String[] SERVER_KEYS = {
+            "address", "host", "servername", "sni", "endpoint", "server"};
 
     private LogExporter() {
     }
@@ -89,13 +91,16 @@ final class LogExporter {
         final String moddir = nonRoot ? NonRootEnv.moddir(c).getPath() : ModuleInstaller.MODDIR;
 
         LinkedHashMap<String, String> entries = new LinkedHashMap<>();
+        boolean hideServers = false;
 
         // 1. files composed by the WebUI (settings.txt, config.txt)
         try {
             JSONObject o = new JSONObject(webFiles == null || webFiles.isEmpty() ? "{}" : webFiles);
+            hideServers = "1".equals(o.optString("_hideServers", ""));
             Iterator<String> it = o.keys();
             while (it.hasNext()) {
                 String k = it.next();
+                if ("_hideServers".equals(k)) continue;
                 String safe = k.replaceAll("[^A-Za-z0-9._-]", "_");
                 if (!safe.isEmpty()) entries.put(safe, o.optString(k, ""));
             }
@@ -122,7 +127,8 @@ final class LogExporter {
         if (session) {
             entries.putIfAbsent("session.txt", sessionInfo(c, cfgDir));
         }
-        entries.put("config.json", configJson(cfgDir + "/config.v3.json"));
+        java.util.LinkedHashSet<String> serverTokens = new java.util.LinkedHashSet<>();
+        entries.put("config.json", configJson(cfgDir + "/config.v3.json", hideServers, serverTokens));
         entries.put("network.txt", networkInfo(nonRoot, datadir, stubdir));
 
         // 3. zip it
@@ -142,6 +148,11 @@ final class LogExporter {
         try (ZipOutputStream z = new ZipOutputStream(new FileOutputStream(zip))) {
             for (Map.Entry<String, String> e : entries.entrySet()) {
                 String text = mask(e.getValue() == null ? "" : e.getValue());
+                if (hideServers && !serverTokens.isEmpty()) {
+                    for (String tok : serverTokens) {
+                        text = text.replace(tok, MASK);
+                    }
+                }
                 if (text.length() > MAX_TEXT_CHARS) {
                     text = "[... truncated, newest " + MAX_TEXT_CHARS + " chars kept ...]\n"
                             + text.substring(text.length() - MAX_TEXT_CHARS);
@@ -221,14 +232,14 @@ final class LogExporter {
     }
 
     /** config.json with credentials hidden and the (possibly huge) dns.hosts table shortened. */
-    private static String configJson(String path) {
+    private static String configJson(String path, boolean hideServers, java.util.Set<String> serverTokens) {
         String raw = sh(
                 "if [ -f " + RootShell.sq(path) + " ]; then cat " + RootShell.sq(path)
                         + "; else echo '(file not found: " + path + ")'; fi", 20_000);
         try {
             Object root = new org.json.JSONTokener(raw).nextValue();
             if (root instanceof JSONObject) {
-                maskJson(root);
+                maskJson(root, hideServers, serverTokens);
                 JSONObject dns = ((JSONObject) root).optJSONObject("dns");
                 JSONObject hosts = dns == null ? null : dns.optJSONObject("hosts");
                 if (hosts != null && hosts.length() > HOSTS_KEPT) {
@@ -251,7 +262,7 @@ final class LogExporter {
         return raw;
     }
 
-    private static void maskJson(Object node) throws JSONException {
+    private static void maskJson(Object node, boolean hideServers, java.util.Set<String> serverTokens) throws JSONException {
         if (node instanceof JSONObject) {
             JSONObject o = (JSONObject) node;
             Iterator<String> it = o.keys();
@@ -271,16 +282,22 @@ final class LogExporter {
                         StringBuilder b = new StringBuilder();
                         for (int i = 0; i < p.length && i < 3; i++) b.append(p[i]).append('.');
                         o.put(k, b.append(MASK).toString());
+                    } else if (hideServers && !s.isEmpty() && Arrays.asList(SERVER_KEYS).contains(lk)) {
+                        String clean = s.replaceFirst(":\\d+$", "");
+                        if (clean.length() >= 4 && !"127.0.0.1".equals(clean) && !"::1".equals(clean) && !"localhost".equalsIgnoreCase(clean)) {
+                            serverTokens.add(clean);
+                        }
+                        o.put(k, MASK);
                     }
                 } else {
-                    maskJson(v);
+                    maskJson(v, hideServers, serverTokens);
                 }
             }
         } else if (node instanceof JSONArray) {
             JSONArray a = (JSONArray) node;
             for (int i = 0; i < a.length(); i++) {
                 Object v = a.get(i);
-                if (!(v instanceof String)) maskJson(v);
+                if (!(v instanceof String)) maskJson(v, hideServers, serverTokens);
             }
         }
     }

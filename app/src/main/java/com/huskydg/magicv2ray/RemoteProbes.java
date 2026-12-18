@@ -116,11 +116,23 @@ final class RemoteProbes {
 
     /** start, wait for the observatory verdict ({@code obsprobe}), stop. */
     RemoteEngine.Result obs(int slot, String configJson, int waitMs) {
+        return obs(slot, configJson, waitMs, null);
+    }
+
+    /** start, wait for the observatory verdict for one or more tags, stop. */
+    RemoteEngine.Result obs(int slot, String configJson, int waitMs, java.util.List<String> tags) {
         RemoteEngine.Result s = start(slot, configJson);
         if (s.code != 0) return s;
         try {
             // obsprobe prints "<tag>\t<alive 0|1>\t<delay ms>" lines
-            return RemoteRootEngine.exec(waitMs + 5_000L, helper.getPath(), "obsprobe", s.err, String.valueOf(waitMs), "proxy");
+            java.util.List<String> argv = new ArrayList<>();
+            argv.add(helper.getPath());
+            argv.add("obsprobe");
+            argv.add(s.err);
+            argv.add(String.valueOf(waitMs));
+            if (tags != null && !tags.isEmpty()) argv.addAll(tags);
+            else argv.add("proxy");
+            return RemoteRootEngine.exec(waitMs + 5_000L, argv.toArray(new String[0]));
         } finally {
             stop(s.out);
         }
