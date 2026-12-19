@@ -156,7 +156,7 @@ One static-ish binary replaces the former `service.sh` + `iptables`/`ip`/busybox
 | `ipt.c/.h`, `netlink.c/.h` | Native xtables engine (talks `IPT_SO_*` sockopts, one atomic replace per table) and netlink (`ip rule/route/addr/link/monitor`) |
 | `exclude.c` | Exclude Apps chain `XRAY_EXCLUDE_APP`, inotify apps monitor, uid of the app itself |
 | `traffic.c` | Traffic Monitor + device control (chains `MV2R_HS_UP`, `MV2R_HS_DN`, `MV2R_TRAFFIC_CTL`) |
-| `latency.c`, `subupdate.c`, `dnsrefresh.c`, `webui.c` | Latency monitor, hourly subscription update, network-change DNS refresh, remote WebUI supervisor |
+| `latency.c`, `subupdate.c`, `dnsrefresh.c`, `webui.c` | Latency monitor, hourly subscription update, pre-start DNS pin refresh, remote WebUI supervisor |
 | `paths.h`, `common.h`, `service.h` | **Paths, constants (`MV_XRAY_UID`), cross-module API**; read these first |
 
 **Control verbs:** `start stop restart reload status reapply start_monitor stop_monitor start_monitor_latency stop_monitor_latency latency_heartbeat reset_mobile_network traffic_poll traffic_readonly traffic_reset traffic_stop` (+ `traffic_block|unblock|limit|limit_all|reset_mac`, `log_read N`, `log_flush`). `status` prints `running` (0) / `stopped` (1) / `crashed` (2).
@@ -224,6 +224,7 @@ Important points:
 | `114340b5` | **DNS: route lookups by purpose.** New optional `purpose` list on a DNS server: `routing` (resolving for routing rules), `outbound` (resolving an address an outbound will dial), `hijack` (answering captured port-53 traffic). Empty = all purposes. A server dedicated to a purpose and without domain rules is picked ahead of domain matching; FakeDNS may not serve `outbound`. Call sites (`proxy/dns`, `proxy/wireguard`, `transport/internet/dialer`, routing DNS context) now state their purpose | `app/dns/*`, `features/dns/client.go`, `features/routing/dns/context.go`, `infra/conf/dns.go`, `proxy/dns/dns.go`, `proxy/wireguard/client.go`, `transport/internet/dialer.go` | Lets the WebUI send outbound-domain lookups (`dnsOutboundDomain`) to different servers than hijacked app DNS |
 | `64d6cf8d` | **Observatory: probe twice on one keep-alive connection.** `probe()` sends the probe URL 2× through the same `http.Transport` (body drained so the connection is reused) and reports the faster one | `app/observatory/observer.go` | Same measurement as v2rayNG's `measureInstDelay`: the second request skips the TCP/proxy/TLS handshakes, so "Check HTTP" and `leastPing` report the real round trip instead of 2–3× it |
 | `66a60dcc` | **Dynamic `localdns` via `MV_DNS_SYSTEM_FD`.** When `MV_DNS_SYSTEM_FD` is set, `localdns` / `dns-gateway.local` queries the host over that Unix stream socket (`get <seq>` → `<seq> <ip1,ip2,...>`) and performs UDP port-53 resolution directly against those IPs | `app/dns/nameserver_localdns.go`, `app/dns/nameserver.go`, `app/dns/dns.go`, `transport/internet/udp/dispatcher.go` | Replaces static `localdns` pinning in `dns.hosts` so network/DNS changes take effect without rewriting config or restarting Xray. Root: `sysdns.c` ↔ `SystemDnsMain`; non-root: `SystemDnsServer` via `vpnrun` |
+| _pending_ | **Built-in dynamic host `gateway.magicv2ray.huskydg.internal`.** Resolves to the device's own addresses at query time (not loopback, link-local, wildcard, multicast, or `lo`/`xraytun*`/`tun*`; same set as the WebUI's `gateway.local`). A `hosts` entry with the same name wins. Addresses come from `net.Interfaces`; when that fails (Android 11+ denies `RTM_GETLINK` to apps) from `RTM_GETADDR` + `SIOCGIFNAME`/`SIOCGIFFLAGS` ioctls. IPv4 listed first, cached 1 s | `app/dns/dns.go`, `app/dns/hosts_gateway.go`, `app/dns/gateway_addrs.go`, `app/dns/gateway_addrs_linux.go`, `app/dns/gateway_addrs_other.go` | Replaces pinning the device addresses in `dns.hosts`: a hotspot client or app can use one fixed name that stays correct after a network change, with no config rewrite and no restart. No dependency on `MV_DNS_SYSTEM_FD` |
 
 **Updating the fork:** rebase the 5 commits onto the new upstream tag, `go test ./app/dns/... ./infra/conf/...`, push `huskydg/xhuskydg`, bump the submodule pointer, rebuild with `./build.sh --update-xray`. Keep this table in sync.
 
@@ -288,7 +289,7 @@ hotspot client ─► tc ingress/egress ─► bpf2socks bridge ─► (same)
 | **External API** | `ExternalApi` (info + state events, `API_LEVEL = 4`), `ExternalSession` (connect/disconnect, caller identity, trust), `ExternalNodes`, `ExternalAssets` (`.dat` override staging), `ExternalAppLog`, `ExternalApiProvider` (ContentProvider), `ExternalControlReceiver`, `ExternalHeadless[Service]`, `ExternalPromptActivity`, `ExternalNodeAccessActivity` |
 | **Remote WebUI** | `RemoteWebServer` (plain HTTP/1.1, no libs), `RemoteApi` (typed REST endpoints), `RemoteAuth` (PBKDF2 hash, sessions, CSRF), `RemoteConfig`, `RemoteEngine`/`RemoteRootEngine`, `RemoteWebMain` (root: runs in bare `app_process`), `RemoteWebService`, `RemoteWebSettings`, `RemotePackages`, `RemoteProbes`, `RemoteReflect` |
 | **Hotspot without root** | `ShizukuHotspot` (app side), `HotspotService` + `IHotspotService.aidl` (privileged side), `HotspotMain`, `HotspotBinder*`, `AdbBridge/AdbHelper/AdbPair*/AdbPorts` (app's own ADB identity for pairing) |
-| **DNS / logs / updates** | `GetRealInterface` (app_process: physical interface for Auto (Workaround)), `DnsRefresh` + `DnsRefreshMain` (re-pin `dns.hosts` after a network change, replaying metadata the WebUI stored), `LogExporter`, `UpdateChecker` + `UpdateJobService`, `ApkInstaller`, `GeoAssets` |
+| **DNS / logs / updates** | `GetRealInterface` (app_process: physical interface for Auto (Workaround)), `DnsRefresh` + `DnsRefreshMain` (re-pin `dns.hosts` before xray starts, replaying metadata the WebUI stored), `LogExporter`, `UpdateChecker` + `UpdateJobService`, `ApkInstaller`, `GeoAssets` |
 | **Utilities** | `RunMode` (root vs nonroot pref), `AppPrefs`, `MiniJson` (dependency-free JSON, shared by app and `app_process` daemon), `NetInfo`, `BatteryOpt`, `Terms`, `SystemUi`, `HiddenApi` |
 
 **Run-mode switch:** `RunMode.get()` → `root` / `nonroot`. The WebUI asks `ksu.mode()`; in non-root mode `KsuBridge` routes `proxy_control` commands to `VpnController.intercept()` instead of a shell.
@@ -316,7 +317,7 @@ Plain JS (no bundler), loaded by `index.html` in a fixed order (`native-shim.js`
 
 1. User picks a node (URI: `vless://`, `vmess://`, `trojan://`, `ss://`, `socks://`, `freedom://direct`, `chain://…`, `policygroup://…`, …).
 2. `main.js` collects settings into `genSettings` and calls `convert_uri_to_xray_json(uri, settings, MV_NONROOT)`.
-3. `finalizeConfigDns()` pins `gateway.local` into `dns.hosts` and stores a metadata blob so `DnsRefresh` can redo it natively after a network change. Outbound domains are not pinned: with `dnsSystemResolveOutbound` the outbound DNS servers are just `localdns` (`_buildOutboundDnsServers`), which xray asks live. Only the node probes still pin (their throw-away xray has no `localdns` bridge).
+3. `gateway.local` is a default alias (`DEFAULT_DNS_HOSTS`) of the fork's built-in `gateway.magicv2ray.huskydg.internal`, which Xray resolves to the device's addresses at query time. Only if a user removed that alias does `finalizeConfigDns()` still pin `gateway.local` into `dns.hosts` and store a metadata blob so `DnsRefresh` can redo it natively before the next start. Outbound domains are not pinned: with `dnsSystemResolveOutbound` the outbound DNS servers are just `localdns` (`_buildOutboundDnsServers`), which xray asks live. Only the node probes still pin (their throw-away xray has no `localdns` bridge).
 4. Result is written (base64, via `writeFileB64`) to `config.v3.json`.
 5. WebUI calls `proxy_control start|reload|restart`.
 
@@ -551,25 +552,19 @@ sequenceDiagram
 
 ### 15.3 Network change while running
 
+A network change never restarts xray. The interface monitor only re-pins the uid rule / ULA, and `localdns` is asked live through `MV_DNS_SYSTEM_FD`. The pins stored in the config (`_mv2r_dyn`) are refreshed by `DnsRefresh` only **before** xray starts (`dns_refresh_prepare()` in root, `refreshConfigBeforeStart()` in non-root).
+
 ```mermaid
 sequenceDiagram
     participant NL as netlink monitor (iface.c)
     participant S as service
-    participant DR as DnsRefresh (app_process)
     participant X as xray
     NL->>S: default network changed
     opt upstreamIface = auto_workaround
         S->>S: GetRealInterface (app_process), cache result
     end
     S->>S: re-pin uid rule (if upstream = auto), reapply ULA
-    S->>DR: dns_refresh_run()
-    DR->>DR: replay saved dns meta (localdns, gateway.local, outbound domains)
-    DR-->>S: config rewritten only if something differs
-    alt pins changed, or active interface switched
-        S->>X: restart_xray() (rules kept, tun briefly down -> blackhole)
-    else pins unchanged on the same interface
-        S->>S: root_direct_window(false), xray keeps running
-    end
+    Note over S,X: xray keeps running, no restart
 ```
 
 ### 15.4 External app session (`magicv2ray://connect`)

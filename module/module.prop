@@ -1,7 +1,7 @@
 id=magic_v2ray
 name=Magic V2Ray
-version=v7.1.3-personal
-versionCode=246
+version=v7.1.4-personal
+versionCode=248
 author=HuskyDG @vincentng295
 description=A system-level transparent proxy routing engine using Xray-core
 updateJson=https://github.com/gnadgnaoh/Magic_V2Ray/releases/latest/download/update.json
