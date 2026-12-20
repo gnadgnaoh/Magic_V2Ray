@@ -1,6 +1,6 @@
 [submodule "core/xray-core"]
 	path = core/xray-core
-	url = https://github.com/vincentng295/Xray-core.git
+	url = https://github.com/gnadgnaoh/Xray-core.git
 	branch = huskydg/xhuskydg
 [submodule "native/curl"]
 	path = native/curl
