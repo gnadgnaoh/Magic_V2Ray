@@ -460,9 +460,9 @@ static pid_t spawn_xray(int *dns_fd_out)
     int out = log_fd();
 
     mv_priv pv;
-    /* Use MV_XRAY_UID as gid too so both bpf2socks' gid bypass and XRAY_SELF_GID (the loop guard on
-     * ancient < 4.3 kernels lacking ambient capabilities) recognise Xray's sockets. */
-    gid_t xgid = MV_XRAY_UID;
+    /* bpf2socks forces every UDP :53 packet into the bridge BEFORE its uid bypass, so xray's own lookups (localdns)
+     * would loop back into xray. Only its gid bypass runs earlier: share the bridge's unique gid in non-TUN engines. */
+    gid_t xgid = use_tun ? MV_XRAY_GID : MV_XRAY_BPF_GID;
     bool drop = mv_priv_prepare(&pv, MV_XRAY_UID, xgid) == 0;
     if (!drop) log_msg("no ambient capabilities on this kernel (%s): xray keeps running as root (gid %d)", strerror(errno), (int)xgid);
 

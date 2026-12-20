@@ -75,11 +75,12 @@ static const struct { uint32_t lo, hi; } UID_LIST[] = { { 0, 2147483647u } };
 #define AID_TETHER_DNS 1052u
 static const uint32_t UID_EXCLUDE[] = { AID_RADIO_UID, AID_CLAT_UID };
 #define XRAY_SELF     SPEC(.owner = true, .uid_lo = MV_XRAY_UID, .uid_hi = MV_XRAY_UID, .target = MVT_RETURN)
-#define XRAY_SELF_GID SPEC(.gid_owner = true, .gid_lo = MV_XRAY_UID, .gid_hi = MV_XRAY_UID, .target = MVT_RETURN)
-/* apps start at 10000 (AID_APP_START). MV_XRAY_UID is far above that range: it is carved out of the REJECT below
- * (xray must reach its own local ports), see hide_rules() */
+#define XRAY_SELF_GID SPEC(.gid_owner = true, .gid_lo = MV_XRAY_BPF_GID, .gid_hi = MV_XRAY_BPF_GID, .target = MVT_RETURN)
+/* apps start at 10000 (AID_APP_START). MV_XRAY_UID (9999) is just below that range, so the REJECT of hide_rules()
+ * never matches xray (it must reach its own local ports) and needs no carve-out */
 #define HIDE_UID_LO 10000u
-/* what older builds used (>= 9999): removed too, so an upgrade without reboot leaves no stale REJECT */
+_Static_assert(MV_XRAY_UID < HIDE_UID_LO, "xray's uid must stay outside the hidden range");
+/* what the oldest builds used (>= 9999): removed too, so an upgrade without reboot leaves no stale REJECT */
 #define LEGACY_HIDE_UID_LO 9999u
 /* filter/OUTPUT -> XRAY_EXCLUDE_TUN (filled by exclude.c): excluded apps may not bind a socket to the tun */
 #define TUN_BLOCK_CHAIN "XRAY_EXCLUDE_TUN"
@@ -320,11 +321,13 @@ int configure_tun_iface(void)
     return 0;
 }
 
-/* "hide the proxy ports from ordinary apps": REJECT for uid >= HIDE_UID_LO except MV_XRAY_UID. The uid ranges of
- * older builds ([10000, max] and [9999, max]) are deleted too, so an upgrade without reboot leaves no stale REJECT. */
+/* "hide the proxy ports from ordinary apps": REJECT for uid >= HIDE_UID_LO. The uid ranges of older builds
+ * ([9999, max] and [10000, max] minus the old xray uid 999909999) are deleted too, so an upgrade without reboot
+ * leaves no stale REJECT. */
 static const struct { uint32_t lo, hi; bool cur; } HIDE_RANGES[] = {
-    { HIDE_UID_LO, MV_XRAY_UID - 1, true }, { MV_XRAY_UID + 1u, 2147483647u, true },
-    { HIDE_UID_LO, 2147483647u, false }, { LEGACY_HIDE_UID_LO, 2147483647u, false } };
+    { HIDE_UID_LO, 2147483647u, true },
+    { HIDE_UID_LO, MV_XRAY_LEGACY_UID - 1u, false }, { MV_XRAY_LEGACY_UID + 1u, 2147483647u, false },
+    { LEGACY_HIDE_UID_LO, 2147483647u, false } };
 static void hide_rules(ipt_tx *t, bool add)
 {
     for (size_t i = 0; i < sizeof HIDE_RANGES / sizeof *HIDE_RANGES; i++) {
