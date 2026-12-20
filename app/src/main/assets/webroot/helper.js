@@ -1528,16 +1528,10 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                 tag: "proxy",
                 protocol: "vmess",
                 settings: {
-                    packetEncoding: "xudp",
-                    vnext: [{
-                        address: vmessHost,
-                        port: +c.port,
-                        users: [{
-                            id: c.id,
-                            alterId: +c.aid || 0,
-                            security: c.scy || "auto"
-                        }]
-                    }]
+                    address: vmessHost,
+                    port: +c.port,
+                    id: c.id,
+                    security: c.scy || "auto"
                 },
                 streamSettings: {
                     sockopt: directSockopt(settings)
@@ -1583,8 +1577,8 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                 tag: "proxy",
                 protocol: proto,
                 settings: proto === 'trojan'
-                    ? { servers: [{ address: host, port, password: user }] }
-                    : { vnext: [{ address: host, port, users: [{ id: user, encryption: p.get('encryption') || "none", flow: allowFlow ? rawFlow : undefined }] }] },
+                    ? { address: host, port, password: user }
+                    : { address: host, port, id: user, encryption: p.get('encryption') || "none", ...(allowFlow && rawFlow ? { flow: rawFlow } : {}) },
                 streamSettings: {
                     sockopt: directSockopt(settings)
                 }
@@ -1664,12 +1658,10 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                 tag: "proxy",
                 protocol: "shadowsocks",
                 settings: {
-                    servers: [{
-                        address: ssHost,
-                        port: ssPort,
-                        method: method,
-                        password: password || ""
-                    }]
+                    address: ssHost,
+                    port: ssPort,
+                    method: method,
+                    password: password || ""
                 },
                 streamSettings: {
                     network: "tcp",
@@ -1914,14 +1906,12 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                 tag: "proxy",
                 protocol: "socks",
                 settings: {
-                    servers: [{
-                        address: unwrapIPv6(u.hostname),
-                        port: +u.port || 443,
-                        users: u.username ? [{
-                            user: decodeURIComponent(u.username),
-                            pass: decodeURIComponent(u.password || "")
-                        }] : undefined
-                    }]
+                    address: unwrapIPv6(u.hostname),
+                    port: +u.port || 443,
+                    ...(u.username ? {
+                        user: decodeURIComponent(u.username),
+                        pass: decodeURIComponent(u.password || "")
+                    } : {})
                 },
                 streamSettings: {
                     network: "tcp",
@@ -1935,14 +1925,12 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
                 tag: "proxy",
                 protocol: "http",
                 settings: {
-                    servers: [{
-                        address: unwrapIPv6(u.hostname),
-                        port: +u.port || (u.protocol === 'https:' ? 443 : 80),
-                        users: u.username ? [{
-                            user: decodeURIComponent(u.username),
-                            pass: decodeURIComponent(u.password || "")
-                        }] : undefined
-                    }]
+                    address: unwrapIPv6(u.hostname),
+                    port: +u.port || (u.protocol === 'https:' ? 443 : 80),
+                    ...(u.username ? {
+                        user: decodeURIComponent(u.username),
+                        pass: decodeURIComponent(u.password || "")
+                    } : {})
                 },
                 streamSettings: {
                     network: "tcp",
@@ -2001,7 +1989,7 @@ function buildOutboundFromUri(uri, optional_settings, is_nonroot = false, skipAu
             xudpProxyUDP443: "allow"
         };
     } else if (settings.mux && !isDirectOnly && !muxDisallowed) {
-        const hasFlow = outbound.protocol === 'vless' && !!(outbound.settings?.vnext?.[0]?.users?.[0]?.flow);
+        const hasFlow = outbound.protocol === 'vless' && !!(outbound.settings?.flow || outbound.settings?.vnext?.[0]?.users?.[0]?.flow);
         outbound.mux = {
             enabled: true,
             concurrency: hasFlow ? -1 : muxConc,
@@ -2508,8 +2496,8 @@ function convert_outbound_to_uri(outbound) {
 
     try {
         if (proto === 'vmess') {
-            const vnext = outbound.settings.vnext[0];
-            const user  = vnext.users[0];
+            const vnext = outbound.settings.vnext ? outbound.settings.vnext[0] : outbound.settings;
+            const user  = vnext.users ? vnext.users[0] : outbound.settings;
             const tls   = ss.tlsSettings || {};
             const reality = ss.realitySettings || {};
 
@@ -2581,12 +2569,13 @@ function convert_outbound_to_uri(outbound) {
         if (proto === 'vless' || proto === 'trojan') {
             let user, host, port;
             if (proto === 'vless') {
-                const vnext = outbound.settings.vnext[0];
-                user = vnext.users[0].id;
+                const vnext = outbound.settings.vnext ? outbound.settings.vnext[0] : outbound.settings;
+                const u0 = vnext.users ? vnext.users[0] : outbound.settings;
+                user = u0.id;
                 host = vnext.address;
                 port = vnext.port;
             } else {
-                const srv = outbound.settings.servers[0];
+                const srv = outbound.settings.servers ? outbound.settings.servers[0] : outbound.settings;
                 user = srv.password;
                 host = srv.address;
                 port = srv.port;
@@ -2660,9 +2649,10 @@ function convert_outbound_to_uri(outbound) {
             }
 
             if (proto === 'vless') {
-                const flow = outbound.settings.vnext[0].users[0].flow;
+                const u0 = outbound.settings.vnext?.[0]?.users?.[0] || outbound.settings;
+                const flow = u0.flow;
                 if (flow) q.flow = flow;
-                const enc = outbound.settings.vnext[0].users[0].encryption;
+                const enc = u0.encryption;
                 if (enc && enc !== 'none') q.encryption = enc;
             }
 
@@ -2675,7 +2665,7 @@ function convert_outbound_to_uri(outbound) {
         }
 
         if (proto === 'shadowsocks') {
-            const srv = outbound.settings.servers[0];
+            const srv = outbound.settings.servers ? outbound.settings.servers[0] : outbound.settings;
             // userinfo = base64(method:password)  — SIP002 style
             const userInfo = btoa(`${srv.method}:${srv.password}`);
             const nodeTag = 'SS Node';

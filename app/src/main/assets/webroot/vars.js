@@ -473,15 +473,11 @@ const customConfigTemplate = () => `{
       "tag": "proxy",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "example.com",
-            "port": 443,
-            "users": [
-              { "id": "00000000-0000-0000-0000-000000000000", "encryption": "none", "flow": "" }
-            ]
-          }
-        ]
+        "address": "example.com",
+        "port": 443,
+        "id": "00000000-0000-0000-0000-000000000000",
+        "encryption": "none",
+        "flow": ""
       },
       "streamSettings": {
         "network": "tcp",
