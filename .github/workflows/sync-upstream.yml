@@ -1,0 +1,181 @@
+name: Auto-sync upstream
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Check & merge upstream
+    if: github.repository != 'vincentng295/Magic_V2Ray'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_URL: https://github.com/vincentng295/Magic_V2Ray.git
+      UPSTREAM_BRANCH: main
+      TARGET_BRANCH: personal
+    steps:
+      - name: Checkout target branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: personal
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Check, merge, and trigger build
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch --no-tags "$UPSTREAM_URL" "${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"
+
+          ahead=$(git rev-list --count "HEAD..upstream/${UPSTREAM_BRANCH}")
+          if [ "$ahead" -eq 0 ]; then
+            echo "Already up to date with upstream/${UPSTREAM_BRANCH}"
+            exit 0
+          fi
+
+          echo "Found ${ahead} new commit(s) on upstream/${UPSTREAM_BRANCH}."
+          up_ver_raw=$(git show "upstream/${UPSTREAM_BRANCH}:module/module.prop" | sed -n 's/^version=//p' | head -n 1 | tr -d '\r')
+          base_ver=${up_ver_raw%% *}
+          [ -n "$base_ver" ] || base_ver="upstream"
+          commits=$(git log --oneline --no-merges "HEAD..upstream/${UPSTREAM_BRANCH}" | head -n 30)
+
+          git merge --no-commit --no-ff "upstream/${UPSTREAM_BRANCH}" || true
+
+          unmerged=$(git diff --name-only --diff-filter=U)
+          code_conflicts=""
+          if [ -n "$unmerged" ]; then
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              if [ "$f" != "module/module.prop" ] && [ "$f" != "CHANGELOG.md" ]; then
+                code_conflicts="${code_conflicts}${f}"$'\n'
+              fi
+            done <<< "$unmerged"
+          fi
+
+          if [ -n "$code_conflicts" ]; then
+            echo "Code conflicts detected; aborting merge and notifying via Issue."
+            git merge --abort
+
+            issue_title="Upstream sync conflict: ${base_ver}"
+            body=$(printf 'Auto-sync from `vincentng295/Magic_V2Ray` (`%s`, `%s`) found **code conflicts** and aborted safely without modifying `%s`.\n\n### Conflicting files\n```\n%s```\n\n### New upstream commits (%s)\n```\n%s\n```\n\n### Run\n%s/%s/actions/runs/%s\n' \
+              "$UPSTREAM_BRANCH" "$base_ver" "$TARGET_BRANCH" "$code_conflicts" "$ahead" "$commits" \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+
+            existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 50 --json number,title \
+              --jq '.[] | select(.title | startswith("Upstream sync conflict:")) | .number' | head -n 1 || true)
+
+            if [ -n "$existing" ]; then
+              gh issue edit "$existing" --repo "$GITHUB_REPOSITORY" --title "$issue_title"
+              gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+              echo "Updated existing conflict issue #${existing}."
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$issue_title" --body "$body"
+              echo "Created new conflict issue."
+            fi
+            exit 0
+          fi
+
+          # Preserve Personal versioning & updateJson in module/module.prop
+          up_code=$(git show "upstream/${UPSTREAM_BRANCH}:module/module.prop" | sed -n 's/^versionCode=//p' | head -n 1 | tr -d '[:space:]')
+          cur_code=$(git show "HEAD:module/module.prop" | sed -n 's/^versionCode=//p' | head -n 1 | tr -d '[:space:]')
+          [[ "$up_code" =~ ^[0-9]+$ ]] || up_code=0
+          [[ "$cur_code" =~ ^[0-9]+$ ]] || cur_code=0
+          if [ "$up_code" -gt "$cur_code" ]; then
+            new_code=$((up_code + 1))
+          else
+            new_code=$((cur_code + 1))
+          fi
+          new_ver="${base_ver}-personal"
+          update_url="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/update.json"
+
+          python3 - "$UPSTREAM_BRANCH" "$new_ver" "$new_code" "$update_url" <<'PY'
+          import subprocess, sys, re
+          up_branch, new_ver, new_code, update_url = sys.argv[1:5]
+          raw = subprocess.check_output(["git", "show", f"upstream/{up_branch}:module/module.prop"]).decode("utf-8", errors="replace").replace("\r\n", "\n")
+          lines = raw.splitlines()
+          out = []
+          seen = set()
+          for line in lines:
+              if line.startswith("version="):
+                  out.append(f"version={new_ver}")
+                  seen.add("version")
+              elif line.startswith("versionCode="):
+                  out.append(f"versionCode={new_code}")
+                  seen.add("versionCode")
+              elif line.startswith("updateJson="):
+                  out.append(f"updateJson={update_url}")
+                  seen.add("updateJson")
+              else:
+                  out.append(line)
+          if "version" not in seen:
+              out.append(f"version={new_ver}")
+          if "versionCode" not in seen:
+              out.append(f"versionCode={new_code}")
+          if "updateJson" not in seen:
+              out.append(f"updateJson={update_url}")
+          with open("module/module.prop", "w", encoding="utf-8", newline="\n") as f:
+              f.write("\n".join(out) + "\n")
+          PY
+          git add module/module.prop
+
+          # Auto-resolve CHANGELOG.md by keeping Personal header above upstream release notes
+          if echo "$unmerged" | grep -qx "CHANGELOG.md"; then
+            python3 - "$UPSTREAM_BRANCH" "$new_ver" <<'PY'
+          import subprocess, sys, re
+          up_branch, new_ver = sys.argv[1:3]
+          head_cl = subprocess.check_output(["git", "show", "HEAD:CHANGELOG.md"]).decode("utf-8", errors="replace").replace("\r\n", "\n")
+          up_cl = subprocess.check_output(["git", "show", f"upstream/{up_branch}:CHANGELOG.md"]).decode("utf-8", errors="replace").replace("\r\n", "\n")
+          m = re.search(r'^# Magic V2Ray v[0-9]+\.[0-9]+\.[0-9]+ Release Notes', head_cl, flags=re.M)
+          prefix = head_cl[:m.start()].rstrip() if m else f"# Magic V2Ray {new_ver} (Stable Personal)"
+          prefix_lines = prefix.splitlines()
+          if prefix_lines:
+              prefix_lines[0] = f"# Magic V2Ray {new_ver} (Stable Personal)"
+          else:
+              prefix_lines = [f"# Magic V2Ray {new_ver} (Stable Personal)"]
+          merged = "\n".join(prefix_lines).rstrip() + "\n\n---\n\n" + up_cl.lstrip()
+          with open("CHANGELOG.md", "w", encoding="utf-8", newline="\n") as f:
+              f.write(merged)
+          PY
+            git add CHANGELOG.md
+          fi
+
+          # Safety check: ensure no leftover conflict markers in staged files
+          if git diff --cached -S'<<<<<<<' --name-only | grep -q . || \
+             git diff --cached -S'>>>>>>>' --name-only | grep -q .; then
+            echo "::error::Conflict markers detected after auto-resolution; aborting."
+            git merge --abort
+            exit 1
+          fi
+
+          git commit -m "merge(auto): sync upstream ${base_ver} into personal (${new_ver})"
+          git push origin "HEAD:refs/heads/${TARGET_BRANCH}"
+          echo "Auto-merged upstream ${base_ver} into ${TARGET_BRANCH} as ${new_ver} (versionCode=${new_code})."
+
+          # Close any previously open conflict alert issues
+          open_issues=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 50 --json number,title \
+            --jq '.[] | select(.title | startswith("Upstream sync conflict:")) | .number' || true)
+          if [ -n "$open_issues" ]; then
+            while IFS= read -r num; do
+              [ -n "$num" ] || continue
+              gh issue close "$num" --repo "$GITHUB_REPOSITORY" \
+                --comment "Resolved automatically by syncing upstream \`${base_ver}\` into \`${TARGET_BRANCH}\` (\`${new_ver}\`)."
+            done <<< "$open_issues"
+          fi
+
+          # Pushes with GITHUB_TOKEN do not trigger on: push workflows, so dispatch ci.yml explicitly.
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$TARGET_BRANCH"
+          echo "Triggered ci.yml on ${TARGET_BRANCH}."
