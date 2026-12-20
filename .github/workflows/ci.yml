@@ -257,7 +257,6 @@ jobs:
       # both write it here, PRs and other branches only read it.
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
         with:
-          gradle-version: '9.9.4'
           cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/alpha' && github.ref != 'refs/heads/personal' && !startsWith(github.ref, 'refs/heads/dev') && !startsWith(github.ref, 'refs/heads/test') && !startsWith(github.ref, 'refs/heads/exp') }}
 
       - name: Apply Xray-core source overlays
