@@ -299,12 +299,12 @@ build_helper() {
 
     echo "==> building xhuskydg_helper for ${arch} (NDK: ${ndk}, xray sha256 ${xsha})"
     local obj; obj=$(mktemp -d)
-    local cflags=(-std=gnu11 -D_GNU_SOURCE -Os -ffunction-sections -fdata-sections
+    local cflags=(-std=gnu11 -D_GNU_SOURCE -Os -flto=thin -ffunction-sections -fdata-sections
                   -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
                   -fstack-protector-strong -Wall -Wextra -Wno-override-init
                   "-DMV_XTABLES_LOCK=\"${MV_XTABLES_LOCK}\""
                   "-DMV_XRAY_SHA256=\"${xsha}\"")
-    local cxxflags=(-std=c++17 -Os -ffunction-sections -fdata-sections -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
+    local cxxflags=(-std=c++17 -Os -flto=thin -ffunction-sections -fdata-sections -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
     local objs=() src o
     for src in native/jni/service/*.c; do
         o="${obj}/$(basename "${src%.c}").o"
@@ -319,7 +319,7 @@ build_helper() {
     mkdir -p "$dest"
     # curl's archive comes before BoringSSL (it needs it); zlib is the NDK's static libz.a.
     "$cxx" "${objs[@]}" "native/curl/.build/${arch}/libmvcurl.a" "$BSSL_SSL" "$BSSL_CRYPTO" \
-        -static -Wl,--gc-sections -Wl,-z,relro,-z,now "$PAGE_LDFLAG" -lz -o "${obj}/xhuskydg_helper"
+        -static -flto=thin -Wl,--gc-sections -Wl,--icf=all -Wl,-z,relro,-z,now "$PAGE_LDFLAG" -lz -o "${obj}/xhuskydg_helper"
     "${tc}/llvm-strip" "${obj}/xhuskydg_helper"
     install -m 0755 "${obj}/xhuskydg_helper" "${dest}/xhuskydg_helper"
     echo -n "$hash" > "$vfile"

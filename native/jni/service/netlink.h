@@ -82,5 +82,6 @@ int  nl_default_table(void);
 int  nl_monitor_open(void);
 
 int  link_set_mtu(const char *dev, int mtu);
+int  link_set_txqueuelen(const char *dev, int qlen);
 int  link_set_up(const char *dev, bool up);
 #endif

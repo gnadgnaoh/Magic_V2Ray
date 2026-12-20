@@ -1,17 +1,22 @@
 package com.huskydg.magicv2ray;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.TrafficStats;
+import android.os.Build;
 import android.os.PowerManager;
 
 import java.io.BufferedReader;
 import java.io.FileReader;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
@@ -37,6 +42,8 @@ final class TrafficMeter {
     private static final int XRAY_UID = 999909999;
 
     private static ScheduledExecutorService exec;
+    private static ScheduledFuture<?> task;
+    private static BroadcastReceiver screenReceiver;
     private static Context app;
     private static volatile String line = "";     // "↑ 1.2 KB/s  ↓ 30 KB/s", "" until two samples exist
     private static volatile String totals = "";    // "Total ↑ 3.1 MB  ↓ 40 MB since the proxy started"
@@ -75,10 +82,55 @@ final class TrafficMeter {
             t.setDaemon(true);
             return t;
         });
-        exec.scheduleWithFixedDelay(TrafficMeter::sample, 0, PERIOD_MS, TimeUnit.MILLISECONDS);
+        screenReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                String action = intent == null ? null : intent.getAction();
+                synchronized (TrafficMeter.class) {
+                    if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                        if (task != null) {
+                            task.cancel(false);
+                            task = null;
+                        }
+                    } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                        // Reset sample baseline so waking does not average across the entire sleep window.
+                        prevT = 0;
+                        prevTx = prevRx = -1;
+                        scheduleLocked();
+                    }
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= 33) {
+            app.registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            app.registerReceiver(screenReceiver, filter);
+        }
+        scheduleLocked();
+    }
+
+    private static void scheduleLocked() {
+        if (exec == null || task != null || app == null) return;
+        PowerManager pm = (PowerManager) app.getSystemService(Context.POWER_SERVICE);
+        if (pm != null && !pm.isInteractive()) return;
+        task = exec.scheduleWithFixedDelay(TrafficMeter::sample, 0, PERIOD_MS, TimeUnit.MILLISECONDS);
     }
 
     static synchronized void stop() {
+        if (screenReceiver != null && app != null) {
+            try {
+                app.unregisterReceiver(screenReceiver);
+            } catch (RuntimeException ignored) {
+            }
+            screenReceiver = null;
+        }
+        if (task != null) {
+            task.cancel(false);
+            task = null;
+        }
         if (exec == null) return;
         exec.shutdownNow();
         exec = null;

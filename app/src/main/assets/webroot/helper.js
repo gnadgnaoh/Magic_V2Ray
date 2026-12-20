@@ -20,7 +20,8 @@ function directSockopt(settings) {
         "domainStrategy": "UseIP",
         "happyEyeballs": { ...FREEDOM_HAPPY_EYEBALLS },
         "tcpKeepAliveIdle": 120,
-        "tcpKeepAliveInterval": 30
+        "tcpKeepAliveInterval": 30,
+        "tcpUserTimeout": 10000
     };
     if (settings && settings.tcpFastOpen === true) so.tcpFastOpen = true;
     if (settings && typeof settings.tcpCongestion === "string" && settings.tcpCongestion.trim()) {
@@ -553,6 +554,7 @@ function _applyChainSockopt(so, prevTag, settings) {
         delete so.happyEyeballs;
         delete so.tcpKeepAliveIdle;
         delete so.tcpKeepAliveInterval;
+        delete so.tcpUserTimeout;
         delete so.tcpFastOpen;
         delete so.tcpCongestion;
         so.dialerProxy = prevTag;
@@ -1139,10 +1141,11 @@ function buildDnsEngineOptions(settings) {
     const disableFallback = s.dnsDisableFallback === true;
     if (disableCache) o.disableCache = true;
     // serveStale is constrained by disableCache, so it is meaningless then.
-    if (!disableCache && s.dnsServeStale === true) {
+    // Enabled by default (RFC 8767) for instant 0ms DNS responses when waking from Doze.
+    if (!disableCache && s.dnsServeStale !== false) {
         o.serveStale = true;
         const ttl = parseInt(s.dnsServeExpiredTTL, 10);
-        if (ttl > 0) o.serveExpiredTTL = ttl;
+        o.serveExpiredTTL = ttl > 0 ? ttl : 86400;
     }
     if (disableFallback) o.disableFallback = true;
     // disableFallbackIfMatch is redundant once fallback is fully disabled.
@@ -1339,8 +1342,8 @@ function _defaultGenSettings(optional_settings) {
         dnsViaProxy: true,
         hijackDns: true,
         dnsDisableCache: false,
-        dnsServeStale: false,
-        dnsServeExpiredTTL: 0,
+        dnsServeStale: true,
+        dnsServeExpiredTTL: 86400,
         dnsDisableFallback: false,
         dnsDisableFallbackIfMatch: false,
         dnsParallelQuery: false,
@@ -2159,6 +2162,10 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
         policy: {
             levels: {
                 "0": {
+                    handshake: 4,
+                    connIdle: 180,
+                    uplinkOnly: 2,
+                    downlinkOnly: 5,
                     bufferSize: (() => { const b = parseInt(settings.bufferSize, 10); return (Number.isInteger(b) && b >= 4 && b <= 4096) ? b : 64; })(),
                     statsUserUplink: false,
                     statsUserDownlink: false

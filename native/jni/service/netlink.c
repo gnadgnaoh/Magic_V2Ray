@@ -860,6 +860,17 @@ int link_set_mtu(const char *dev, int mtu)
     return rc;
 }
 
+int link_set_txqueuelen(const char *dev, int qlen)
+{
+    struct ifreq ifr; int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), rc = 0;
+    if (s < 0) return -errno;
+    memset(&ifr, 0, sizeof ifr);
+    snprintf(ifr.ifr_name, IFNAMSIZ, "%s", dev); ifr.ifr_qlen = qlen;
+    if (ioctl(s, SIOCSIFTXQLEN, &ifr) < 0) rc = -errno;
+    close(s);
+    return rc;
+}
+
 int link_set_up(const char *dev, bool up)
 {
     struct ifreq ifr; int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), rc = 0;

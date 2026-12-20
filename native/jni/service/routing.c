@@ -159,8 +159,8 @@ static void load_cfg(cfg_t *c)
 
 static void sysctl_w(const char *path, const char *v) { u_write(path, v); }
 
-/* Saves original kernel TCP tuning once per engine session, applies low-latency TCP sysctls
- * (and BBR when compiled into the running kernel), and restores originals on stop. */
+/* Saves original kernel TCP/UDP/qdisc tuning once per engine session, applies low-latency
+ * sysctls (BBR+fq, PLPMTUD, passive ECN, QUIC UDP buffers), and restores originals on stop. */
 static void tcp_tune_apply(void)
 {
     static const char *const keys[] = {
@@ -168,9 +168,14 @@ static void tcp_tune_apply(void)
         "/proc/sys/net/ipv4/tcp_notsent_lowat",
         "/proc/sys/net/ipv4/tcp_fastopen",
         "/proc/sys/net/ipv4/tcp_congestion_control",
+        "/proc/sys/net/ipv4/tcp_mtu_probing",
+        "/proc/sys/net/ipv4/tcp_ecn",
+        "/proc/sys/net/core/default_qdisc",
+        "/proc/sys/net/core/rmem_max",
+        "/proc/sys/net/core/wmem_max",
     };
     if (!u_exists(SYSCTL_ORIG_FILE)) {
-        char saved[512] = "";
+        char saved[1024] = "";
         size_t off = 0;
         for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
             char cur[64];
@@ -185,6 +190,10 @@ static void tcp_tune_apply(void)
 
     sysctl_w("/proc/sys/net/ipv4/tcp_slow_start_after_idle", "0");
     sysctl_w("/proc/sys/net/ipv4/tcp_notsent_lowat", "16384");
+    /* RFC 4821 PLPMTUD blackhole detection (0 overhead on healthy paths). */
+    sysctl_w("/proc/sys/net/ipv4/tcp_mtu_probing", "1");
+    /* RFC 3168 / RFC 8311 passive ECN: negotiate only when peer supports it. */
+    sysctl_w("/proc/sys/net/ipv4/tcp_ecn", "2");
     {
         char tfo[32];
         if (u_read("/proc/sys/net/ipv4/tcp_fastopen", tfo, sizeof tfo) > 0) {
@@ -196,21 +205,39 @@ static void tcp_tune_apply(void)
         char avail[256];
         if (u_read("/proc/sys/net/ipv4/tcp_available_congestion_control", avail, sizeof avail) > 0) {
             u_trim(avail);
-            if (in_words(avail, "bbr")) sysctl_w("/proc/sys/net/ipv4/tcp_congestion_control", "bbr");
+            if (in_words(avail, "bbr")) {
+                sysctl_w("/proc/sys/net/core/default_qdisc", "fq");
+                sysctl_w("/proc/sys/net/ipv4/tcp_congestion_control", "bbr");
+            }
+        }
+    }
+    /* Raise UDP/socket buffer caps to 7.5 MB for QUIC / Hysteria2 / XHTTP-H3 / MASQUE / WireGuard. */
+    {
+        static const char *const buf_keys[] = {
+            "/proc/sys/net/core/rmem_max",
+            "/proc/sys/net/core/wmem_max",
+        };
+        for (size_t i = 0; i < sizeof buf_keys / sizeof *buf_keys; i++) {
+            char cur[32];
+            if (u_read(buf_keys[i], cur, sizeof cur) > 0) {
+                u_trim(cur);
+                if (strtol(cur, NULL, 10) < 7500000L) sysctl_w(buf_keys[i], "7500000");
+            }
         }
     }
 }
 
 static void tcp_tune_restore(void)
 {
-    char saved[512];
+    char saved[1024];
     if (u_read(SYSCTL_ORIG_FILE, saved, sizeof saved) > 0) {
         char *saveptr = NULL;
         for (char *line = strtok_r(saved, "\r\n", &saveptr); line; line = strtok_r(NULL, "\r\n", &saveptr)) {
             char *eq = strchr(line, '=');
             if (!eq || eq == line || !eq[1]) continue;
             *eq = 0;
-            if (!strncmp(line, "/proc/sys/net/ipv4/", 19)) sysctl_w(line, eq + 1);
+            if (!strncmp(line, "/proc/sys/net/ipv4/", 19) || !strncmp(line, "/proc/sys/net/core/", 19))
+                sysctl_w(line, eq + 1);
         }
     }
     unlink(SYSCTL_ORIG_FILE);
@@ -276,6 +303,7 @@ int configure_tun_iface(void)
         if (settings_query("mtu", mv, sizeof mv) && mv[0]) mtu = atoi(mv);
         if (mtu < 1280 || mtu > 9000) mtu = 1350;
         NOP(link_set_mtu(TUN_NAME, mtu));
+        NOP(link_set_txqueuelen(TUN_NAME, 1000));
     }
     struct in_addr a4; inet_pton(AF_INET, "198.18.0.1", &a4);
     NOP(nl_addr_add(AF_INET, TUN_NAME, &a4, 16, 0, false)); // 198.18.0.1/16

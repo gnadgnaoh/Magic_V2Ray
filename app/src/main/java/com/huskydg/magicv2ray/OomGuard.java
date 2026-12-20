@@ -1,6 +1,11 @@
 package com.huskydg.magicv2ray;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.os.Build;
+import android.os.PowerManager;
 import android.os.Process;
 
 import java.io.BufferedReader;
@@ -8,6 +13,7 @@ import java.io.FileReader;
 import java.io.IOException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -15,16 +21,18 @@ import java.util.concurrent.TimeUnit;
  * /proc/&lt;pid&gt;/oom_score_adj, so the "proxy active" notification (and the tile) survive.
  *
  * The activity manager rewrites oom_score_adj whenever the process changes state (foreground,
- * cached, ...), so the value is checked every few seconds and written again only when it was
- * changed back. The check reads the file directly; su is only spawned when a write is needed.
+ * cached, ...), so the value is checked periodically while the screen is on and written again
+ * only when it was changed back. Paused on ACTION_SCREEN_OFF for 0 wakeups during sleep.
  */
 final class OomGuard {
 
     private static final int PROTECTED = -1000;
-    private static final long PERIOD_S = 10;
+    private static final long PERIOD_S = 60;
     private static final int MAX_FAILS = 3;
 
     private static ScheduledExecutorService exec;
+    private static ScheduledFuture<?> task;
+    private static BroadcastReceiver screenReceiver;
     private static int fails;
 
     private OomGuard() {
@@ -34,14 +42,53 @@ final class OomGuard {
     static synchronized void start(Context ctx) {
         if (RunMode.isNonRoot(ctx)) return;
         fails = 0;
-        if (exec != null) return;
-        final Context app = ctx.getApplicationContext();
-        exec = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "mv-oom-guard");
-            t.setDaemon(true);
-            return t;
-        });
-        exec.scheduleWithFixedDelay(() -> tick(app), 0, PERIOD_S, TimeUnit.SECONDS);
+        final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        if (exec == null) {
+            exec = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "mv-oom-guard");
+                t.setDaemon(true);
+                return t;
+            });
+        }
+        if (screenReceiver == null) {
+            screenReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    String action = intent == null ? null : intent.getAction();
+                    synchronized (OomGuard.class) {
+                        if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                            pauseLocked();
+                        } else if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
+                            scheduleLocked(app);
+                        }
+                    }
+                }
+            };
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_SCREEN_OFF);
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            filter.addAction(Intent.ACTION_USER_PRESENT);
+            if (Build.VERSION.SDK_INT >= 33) {
+                app.registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                app.registerReceiver(screenReceiver, filter);
+            }
+        }
+        scheduleLocked(app);
+    }
+
+    private static void scheduleLocked(Context app) {
+        if (exec == null || task != null) return;
+        PowerManager pm = (PowerManager) app.getSystemService(Context.POWER_SERVICE);
+        if (pm != null && !pm.isInteractive()) return;
+        task = exec.scheduleWithFixedDelay(() -> tick(app), 0, PERIOD_S, TimeUnit.SECONDS);
+    }
+
+    private static void pauseLocked() {
+        if (task != null) {
+            task.cancel(false);
+            task = null;
+        }
     }
 
     private static void tick(Context app) {

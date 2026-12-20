@@ -269,6 +269,29 @@ public class MagicVpnService extends VpnService {
             } catch (IOException ignored) {
             }
         }
+        try {
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            syncUnderlyingNetwork(cm != null ? cm.getActiveNetwork() : null);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    /** Keeps Android's VPN network capabilities and metered state aligned with the physical transport. */
+    private void syncUnderlyingNetwork(Network n) {
+        if (tun == null) return;
+        try {
+            if (n == null) {
+                setUnderlyingNetworks(null);
+                return;
+            }
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            if (cm == null) return;
+            NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+            if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                setUnderlyingNetworks(new Network[]{n});
+            }
+        } catch (RuntimeException ignored) {
+        }
     }
 
     // ------------------------------------------------------- apply proxy on ...
@@ -299,15 +322,24 @@ public class MagicVpnService extends VpnService {
     }
 
     private void watchNetwork() {
-        if (netMode == 0 || netCb != null) return;
+        if (netCb != null) return;
         try {
             ConnectivityManager cm = getSystemService(ConnectivityManager.class);
-            netExec = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "mv-vpn-net"));
+            if (netMode != 0) {
+                netExec = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "mv-vpn-net"));
+            }
             netCb = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network n) {
+                    netCur = n;
+                    syncUnderlyingNetwork(n);
+                }
+
                 @Override
                 public void onCapabilitiesChanged(Network n, NetworkCapabilities c) {
                     netCur = n;
-                    onNetKind(kindOf(c));
+                    syncUnderlyingNetwork(n);
+                    if (netMode != 0) onNetKind(kindOf(c));
                 }
 
                 @Override
@@ -316,7 +348,10 @@ public class MagicVpnService extends VpnService {
                     // previous network must not wipe out the kind of the one that replaced it,
                     // otherwise applyNetwork() sees "unknown", keeps the old state and the
                     // selected network stays in standby (traffic, IPv6 included, goes direct).
-                    if (n.equals(netCur)) netKind = NET_UNKNOWN;   // keep the state until a new network shows up
+                    if (n.equals(netCur)) {
+                        netKind = NET_UNKNOWN;   // keep the state until a new network shows up
+                        syncUnderlyingNetwork(null);
+                    }
                 }
             };
             cm.registerDefaultNetworkCallback(netCb);
