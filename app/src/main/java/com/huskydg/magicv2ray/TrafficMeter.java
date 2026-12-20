@@ -39,7 +39,7 @@ final class TrafficMeter {
 
     private static final long PERIOD_MS = 2500;
     private static final int ROOT_CAT_EVERY = 2;
-    private static final int XRAY_UID = 999909999;
+    private static final int XRAY_UID = 9999;
 
     private static ScheduledExecutorService exec;
     private static ScheduledFuture<?> task;

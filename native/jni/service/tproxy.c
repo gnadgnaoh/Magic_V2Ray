@@ -811,9 +811,9 @@ static void build_tproxy_mangle(ipt_tx *t, bool v6, int port, const tp_policy *p
     NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.owner = true, .uid_lo = MV_XRAY_UID, .uid_hi = MV_XRAY_UID,
                                           .target = MVT_MARK, .set_mark = 0, .set_mask = PROXY_MARK)));
     NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.owner = true, .uid_lo = MV_XRAY_UID, .uid_hi = MV_XRAY_UID, .target = MVT_RETURN)));
-    NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.gid_owner = true, .gid_lo = MV_XRAY_UID, .gid_hi = MV_XRAY_UID,
+    NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.gid_owner = true, .gid_lo = MV_XRAY_BPF_GID, .gid_hi = MV_XRAY_BPF_GID,
                                           .target = MVT_MARK, .set_mark = 0, .set_mask = PROXY_MARK)));
-    NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.gid_owner = true, .gid_lo = MV_XRAY_UID, .gid_hi = MV_XRAY_UID, .target = MVT_RETURN)));
+    NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.gid_owner = true, .gid_lo = MV_XRAY_BPF_GID, .gid_hi = MV_XRAY_BPF_GID, .target = MVT_RETURN)));
     /* Fast path: a flow already classified "proxy" keeps PROXY_MARK in ONE bit of its connmark (masked
      * save/restore, the rest of the connmark is never touched). Its later packets stop after 2 rules instead of
      * walking the ~40-rule classifier. A ROM that rewrites the whole connmark only makes that flow be
@@ -937,7 +937,7 @@ static void add_v6_block_filter(ipt_tx *t, const tp_policy *p, bool dns6_tproxie
     NOP(ipt_new_chain(t, "XRAY_EXCLUDE_APP"));
     ensure_clean_chain(t, TP_V6BLK_CHAIN);
     NOP(ipt_append(t, TP_V6BLK_CHAIN, &SPEC(.owner = true, .uid_lo = MV_XRAY_UID, .uid_hi = MV_XRAY_UID, .target = MVT_RETURN)));
-    NOP(ipt_append(t, TP_V6BLK_CHAIN, &SPEC(.gid_owner = true, .gid_lo = MV_XRAY_UID, .gid_hi = MV_XRAY_UID, .target = MVT_RETURN)));
+    NOP(ipt_append(t, TP_V6BLK_CHAIN, &SPEC(.gid_owner = true, .gid_lo = MV_XRAY_BPF_GID, .gid_hi = MV_XRAY_BPF_GID, .target = MVT_RETURN)));
     NOP(ipt_append(t, TP_V6BLK_CHAIN, &SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_EXCLUDE_APP")));
     NOP(ipt_append(t, TP_V6BLK_CHAIN, &SPEC(.out_if = "lo", .target = MVT_RETURN)));
     NOP(ipt_append(t, TP_V6BLK_CHAIN, &SPEC(.out_if = "ipsec+", .target = MVT_RETURN)));
