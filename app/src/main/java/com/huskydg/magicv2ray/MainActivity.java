@@ -832,6 +832,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        if (web != null) web.onResume();
         ApkInstaller.resumeAfterPermission(this);   // back from "install unknown apps": continue the update
         ExternalSession.clearPendingNotification(this);
         UpdateChecker.clearNotification(this);
@@ -850,6 +851,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        if (web != null) web.onPause();
         super.onPause();
     }
 

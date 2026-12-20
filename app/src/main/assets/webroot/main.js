@@ -7611,7 +7611,7 @@ function startLogAutoRefresh() {
     const isEnabled = document.getElementById('log-autorefresh-toggle')?.checked ?? false;
     if (!isEnabled) return;
     const interval = parseInt(document.getElementById('log-autorefresh-interval')?.value || 5000);
-    _logAutoRefreshTimer = setInterval(refreshLog, interval);
+    _logAutoRefreshTimer = setInterval(() => { if (!document.hidden) refreshLog(); }, interval);
 }
 
 function stopLogAutoRefresh() {
@@ -8436,7 +8436,7 @@ function syncLatencyMonitorState() {
 function startLatencyPolling() {
     stopLatencyPolling();
     pollLatency();
-    _latencyPollTimer = setInterval(pollLatency, LATENCY_POLL_MS);
+    _latencyPollTimer = setInterval(() => { if (!document.hidden) pollLatency(); }, LATENCY_POLL_MS);
 }
 
 function stopLatencyPolling() {
