@@ -261,6 +261,7 @@ i18n["zh"] = {
     "desc_rootengine": "选择代理流量的方式",
     "lbl_allowtether": "允许热点/网络共享走代理",
     "desc_allowtether": "让热点/网络共享的客户端流量经代理转发。关闭后，这些客户端将绕过代理，直接联网。",
+    "warn_tether_offload": "检测到热点硬件加速（offload）可能已开启。它会在硬件层转发热点流量，绕过代理，客户端可能不走代理或断线，息屏时尤其明显。请在“开发者选项 → 网络共享硬件加速”中将其关闭。",
     "group_lan_bypass": "绕过局域网",
     "desc_lan_bypass": "勾选的目标地址段将跳过 Xray 直接连接；取消勾选则该地址段的流量交给 Xray 处理。环回地址始终绕过。",
     "btn_lan_select_all": "全部绕过",

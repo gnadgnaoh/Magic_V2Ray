@@ -261,6 +261,7 @@ i18n["zh-tw"] = {
     "desc_rootengine": "選擇代理流量的方式",
     "lbl_allowtether": "允許熱點/網路共用走代理",
     "desc_allowtether": "讓熱點/網路共用的客戶端流量經代理轉發。關閉後，這些客戶端將略過代理，直接連上網路。",
+    "warn_tether_offload": "偵測到網路共用硬體加速（offload）可能已開啟。它會在硬體層轉發熱點流量，略過代理，用戶端可能不走代理或斷線，螢幕關閉時尤其明顯。請在「開發人員選項 → 網路共用硬體加速」中將其關閉。",
     "group_lan_bypass": "略過區域網路",
     "desc_lan_bypass": "勾選的目的位址範圍會跳過 Xray 直接連線；取消勾選則該範圍的流量交給 Xray 處理。迴環位址一律略過。",
     "btn_lan_select_all": "全部略過",

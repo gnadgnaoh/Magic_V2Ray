@@ -261,6 +261,7 @@ i18n["vi"] = {
     "desc_rootengine": "Chọn cách sẽ proxy lưu lượng của bạn",
     "lbl_allowtether": "Chia sẻ mạng Proxy",
     "desc_allowtether": "Định tuyến thiết bị dùng chia sẻ mạng/hotspot qua proxy. Tắt để các thiết bị này bỏ qua proxy và dùng kết nối trực tiếp.",
+    "warn_tether_offload": "Tăng tốc phần cứng chia sẻ kết nối (offload) có vẻ đang bật. Nó chuyển tiếp lưu lượng hotspot bằng phần cứng và bỏ qua proxy, nên thiết bị kết nối có thể không đi qua proxy hoặc bị mất kết nối, nhất là khi tắt màn hình. Hãy tắt trong Tùy chọn nhà phát triển → Tăng tốc phần cứng kết nối.",
     "group_lan_bypass": "Bypass LAN",
     "desc_lan_bypass": "Chọn các dải đích bỏ qua Xray và kết nối trực tiếp. Bỏ chọn một dải để đưa lưu lượng của dải đó vào Xray. Loopback luôn được bypass.",
     "btn_lan_select_all": "Bypass tất cả",

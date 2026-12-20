@@ -265,6 +265,7 @@ const i18n = {
         "desc_rootengine": "Choose the approach that will proxy your traffic",
         "lbl_allowtether": "Allow tether from proxy",
         "desc_allowtether": "Route tethered/hotspot clients through the proxy. Disable to let them bypass the proxy and use the direct connection.",
+        "warn_tether_offload": "Tethering hardware acceleration (offload) looks enabled. It forwards hotspot traffic in hardware and bypasses the proxy, so clients may skip the proxy or lose their connection, especially while the screen is off. Turn it off in Developer options → Tethering hardware acceleration.",
         "group_lan_bypass": "Bypass LAN",
         "desc_lan_bypass": "Tick the destination ranges that skip Xray and connect directly. Untick a range to send that traffic through Xray instead. Loopback is always bypassed.",
         "btn_lan_select_all": "Bypass all",
