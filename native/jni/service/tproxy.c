@@ -52,6 +52,7 @@
 #define TP_OUT_CHAIN    "XRAY_TP_OUT"
 #define TP_CLS_CHAIN    "XRAY_TP_CLS"   /* classifier: only NEW flows walk it when connmark is available */
 #define TP_PRE_CHAIN    "XRAY_TP_PRE"
+#define TP_DIVERT_CHAIN "XRAY_TP_DIVERT"
 #define TP_HS_CHAIN     "XRAY_TP_HS"
 #define TP_LOCAL_CHAIN  "XRAY_TP_LOCAL"
 #define TP_NET_CHAIN    "XRAY_TP_NET"
@@ -66,6 +67,8 @@
 #define TP_REPLY_TABLE  106
 #define TP_REPLY_PREF   995
 #define ANDROID_TBL_BASE 1000
+/* Bit 29 (adjacent to PROXY_MARK bit 30): stored ONLY in ctmark to cache bypassed flows in O(1). */
+#define TP_BYPASS_MARK  0x20000000u
 
 #define MAX_LOCAL_IPS   64
 #define MAX_HS_IFS      16
@@ -104,6 +107,7 @@ static bool g_tp_root_direct;
 static int  g_tp_port;
 static int  g_tp_web_port;
 static bool g_tp_cm4, g_tp_cm6;   /* CONNMARK target + connmark match usable (per family) */
+static bool g_tp_sock4, g_tp_sock_tr4, g_tp_sock6;   /* xt_socket match (DIVERT fast path) */
 static char g_tp_bypass[8][IF_NAMESIZE];
 static int  g_tp_nbypass;
 static tp_dyn_t g_dyn;
@@ -657,6 +661,7 @@ static void loosen_rpf_for_tproxy(void)
     DIR *d = opendir("/proc/sys/net/ipv4/conf");
     u_write("/proc/sys/net/ipv4/conf/all/rp_filter", "2");
     u_write("/proc/sys/net/ipv4/conf/default/rp_filter", "2");
+    u_write("/proc/sys/net/ipv4/conf/lo/rp_filter", "0");
     if (!d) return;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
@@ -708,7 +713,8 @@ static void fill_pre_chain(ipt_tx *t, bool v6, int port, int web_port, const tp_
      * while UDP (FakeUDP, unmarked) keeps working. A packet that belongs to an existing local TCP socket is
      * delivered as-is (classic DIVERT); only TCP, since FakeUDP sockets bound to remote addresses would swallow
      * UDP flows. Xray's own packets also get PROXY_MARK cleared in XRAY_TP_OUT as a second guard. */
-    NOP(ipt_append(t, TP_PRE_CHAIN, &SPEC(.in_if = "lo", .proto = IPPROTO_TCP, .sock_match = true, .target = MVT_RETURN)));
+    if (v6 ? g_tp_sock6 : g_tp_sock4)
+        NOP(ipt_append(t, TP_PRE_CHAIN, &SPEC(.in_if = "lo", .proto = IPPROTO_TCP, .sock_match = true, .target = MVT_RETURN)));
 
     /* Local traffic marked in XRAY_TP_OUT arrives on `lo` with PROXY_MARK: O(1) fast path. */
     static const int protos[2] = { IPPROTO_TCP, IPPROTO_UDP };
@@ -758,6 +764,15 @@ static void build_tproxy_mangle(ipt_tx *t, bool v6, int port, const tp_policy *p
     /* Hotspot target chain (only jumped to from active hotspot interfaces in TP_PRE_CHAIN). */
     ensure_clean_chain(t, TP_HS_CHAIN);
     if (p->tether) {
+        /* Standard kernel DIVERT fast path (docs.kernel.org/networking/tproxy.rst): established
+         * transparent TCP sockets skip local/LAN CIDR walking and the TPROXY target altogether. */
+        if (v6 ? g_tp_sock6 : g_tp_sock_tr4) {
+            ensure_clean_chain(t, TP_DIVERT_CHAIN);
+            NOP(ipt_append(t, TP_DIVERT_CHAIN, &SPEC(.target = MVT_MARK, .set_mark = PROXY_MARK, .set_mask = PROXY_MARK)));
+            NOP(ipt_append(t, TP_DIVERT_CHAIN, &SPEC(.target = MVT_ACCEPT)));
+            NOP(ipt_append(t, TP_HS_CHAIN, &SPEC(.proto = IPPROTO_TCP, .sock_match = true, .sock_transparent = true,
+                                                 .target = MVT_JUMP, .jump_chain = TP_DIVERT_CHAIN)));
+        }
         if (v6) {
             NOP(ipt_append(t, TP_HS_CHAIN, &SPEC(.dst = "::1/128", .target = MVT_RETURN)));
             NOP(ipt_append(t, TP_HS_CHAIN, &SPEC(.dst = "fe80::/10", .target = MVT_RETURN)));
@@ -805,6 +820,9 @@ static void build_tproxy_mangle(ipt_tx *t, bool v6, int port, const tp_policy *p
      * classified again: never a leak, never a break. */
     bool cm = v6 ? g_tp_cm6 : g_tp_cm4;
     if (cm) {
+        /* 2-bit connmark fast path: cached bypass flows (bit 29, ctmark only) and cached proxy flows (bit 30). */
+        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.connmark_match = true, .connmark_val = TP_BYPASS_MARK, .connmark_mask = TP_BYPASS_MARK,
+                                              .target = MVT_RETURN)));
         /* only when the packet has no PROXY_MARK yet: a socket that set it itself (the self-test) keeps it */
         NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.mark_match = true, .mark_inv = true, .mark_val = PROXY_MARK, .mark_mask = PROXY_MARK,
                                               .target = MVT_CONNMARK, .cm_mode = MV_CM_RESTORE,
@@ -814,10 +832,14 @@ static void build_tproxy_mangle(ipt_tx *t, bool v6, int port, const tp_policy *p
     }
     ensure_clean_chain(t, TP_CLS_CHAIN);
     NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.target = MVT_JUMP, .jump_chain = TP_CLS_CHAIN)));
-    if (cm)
+    if (cm) {
         NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.mark_match = true, .mark_val = PROXY_MARK, .mark_mask = PROXY_MARK,
                                               .target = MVT_CONNMARK, .cm_mode = MV_CM_SAVE,
                                               .cm_ctmask = PROXY_MARK, .cm_nfmask = PROXY_MARK)));
+        NOP(ipt_append(t, TP_OUT_CHAIN, &SPEC(.mark_match = true, .mark_inv = true, .mark_val = PROXY_MARK, .mark_mask = PROXY_MARK,
+                                              .target = MVT_CONNMARK, .cm_mode = MV_CM_SET,
+                                              .cm_ctmark = TP_BYPASS_MARK, .cm_ctmask = TP_BYPASS_MARK)));
+    }
     /* 2. Per-app exclusions (exclude.c). */
     NOP(ipt_append(t, TP_CLS_CHAIN, &SPEC(.target = MVT_JUMP, .jump_chain = "XRAY_EXCLUDE_APP")));
     /* 3. Interface exclusions & networkMode BEFORE DNS capture so non-proxied networks keep native DNS. */
@@ -1157,8 +1179,11 @@ int tproxy_apply(int port, const tp_policy *p)
     loosen_rpf_for_tproxy();
 
     pthread_mutex_lock(&g_tp_mu);
-    g_tp_cm4 = ipt_probe_target(AF_INET, "CONNMARK", 1, 1) >= 0;
-    g_tp_cm6 = have6 && ipt_probe_target(AF_INET6, "CONNMARK", 1, 1) >= 0;
+    g_tp_cm4 = ipt_probe_target(AF_INET, "CONNMARK", 1, 1) >= 0 && ipt_probe_match(AF_INET, "connmark", 1, 1) >= 0;
+    g_tp_cm6 = have6 && ipt_probe_target(AF_INET6, "CONNMARK", 1, 1) >= 0 && ipt_probe_match(AF_INET6, "connmark", 1, 1) >= 0;
+    g_tp_sock4 = ipt_probe_match(AF_INET, "socket", 0, 3) >= 0;
+    g_tp_sock_tr4 = ipt_probe_match(AF_INET, "socket", 1, 3) >= 0;
+    g_tp_sock6 = have6 && ipt_probe_match(AF_INET6, "socket", 1, 3) >= 0;
     g_tp_port = port;
     g_tp_ipv6 = p->ipv6;
     g_tp_tether = p->tether;
@@ -1254,9 +1279,9 @@ int tproxy_apply(int port, const tp_policy *p)
         tp_reply_sync(&g_dyn);
     }
     g_tp_active = true;
-    log_msg("tproxy: applied on port %d (v4 rev%d, v6 %s, local v4=%d v6=%d, hotspot=%d, connmark fast path v4=%d v6=%d)",
+    log_msg("tproxy: applied on port %d (v4 rev%d, v6 %s, local v4=%d v6=%d, hotspot=%d, connmark v4=%d v6=%d, divert v4=%d v6=%d)",
             port, rev4, dns6_ok ? (p->ipv6 ? "enabled" : "dns-only") : "off",
-            g_dyn.n4, g_dyn.n6, g_dyn.nhs, g_tp_cm4, g_tp_cm6);
+            g_dyn.n4, g_dyn.n6, g_dyn.nhs, g_tp_cm4, g_tp_cm6, g_tp_sock_tr4, g_tp_sock6);
     pthread_mutex_unlock(&g_tp_mu);
 
     iface_monitor_ensure();                     /* address / hotspot changes arrive through it */
@@ -1321,6 +1346,7 @@ void tproxy_clear(void)
             drop_hook_chain(t, "POSTROUTING", TP_MSS_CHAIN);
             NOP(ipt_flush_chain(t, TP_CLS_CHAIN));   NOP(ipt_delete_chain(t, TP_CLS_CHAIN));
             NOP(ipt_flush_chain(t, TP_HS_CHAIN));    NOP(ipt_delete_chain(t, TP_HS_CHAIN));
+            NOP(ipt_flush_chain(t, TP_DIVERT_CHAIN)); NOP(ipt_delete_chain(t, TP_DIVERT_CHAIN));
             NOP(ipt_flush_chain(t, TP_NET_CHAIN));   NOP(ipt_delete_chain(t, TP_NET_CHAIN));
             NOP(ipt_flush_chain(t, TP_LOCAL_CHAIN)); NOP(ipt_delete_chain(t, TP_LOCAL_CHAIN));
             (void)ipt_tx_commit(t);

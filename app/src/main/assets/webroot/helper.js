@@ -2222,7 +2222,8 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
                 },
                 "streamSettings": {
                     "sockopt": {
-                        "tproxy": "tproxy"
+                        "tproxy": "tproxy",
+                        "tcpFastOpen": true
                     }
                 }
             } : {
