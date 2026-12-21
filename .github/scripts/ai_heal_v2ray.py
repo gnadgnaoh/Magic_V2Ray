@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Autonomous AI fixer for gnadgnaoh/Magic_V2Ray upstream syncs (Hybrid Safe mode).
 
-Uses the same OpenAI-compatible chat/completions secrets as morphe-patches-private:
+Uses hunk-by-hunk resolution per file so even 10,000-line files (main.js, helper.js)
+resolve in a few seconds without HTTP timeouts or accidental truncation.
+
+Secrets (OpenAI-compatible chat/completions):
   AI_API_KEY, AI_API_URL, AI_MODEL (comma-separated fallback models supported).
 
 Safety rule:
@@ -25,7 +28,7 @@ from pathlib import Path
 
 ROOT = Path.cwd().resolve()
 MAX_ROUNDS = int(os.environ.get("AI_MAX_ROUNDS", "3"))
-TIMEOUT = int(os.environ.get("AI_HTTP_TIMEOUT", "120"))
+TIMEOUT = int(os.environ.get("AI_HTTP_TIMEOUT", "180"))
 EFFORT = os.environ.get("AI_REASONING_EFFORT", "medium").strip()
 
 SENSITIVE_FILES = {
@@ -38,18 +41,28 @@ SENSITIVE_FILES = {
     "native/jni/service/netlink.c",
 }
 
-SYSTEM_PROMPT = """You are a senior engineer maintaining the personal fork gnadgnaoh/Magic_V2Ray (branch personal).
-Important customizations to preserve:
-- Split lazy-loaded i18n files: English in app/src/main/assets/webroot/i18n.js; other languages in app/src/main/assets/webroot/i18n/{zh,zh-tw,vi,ru}.js.
+HUNK_RE = re.compile(
+    r"^<{7}[^\n]*\n(.*?)^={7}\n(.*?)^>{7}[^\n]*\n?",
+    flags=re.MULTILINE | re.DOTALL,
+)
+
+SYSTEM_HUNK = """You are a senior engineer maintaining the personal fork gnadgnaoh/Magic_V2Ray (branch personal).
+Customizations to PRESERVE:
+- Split lazy-loaded i18n: English ONLY in app/src/main/assets/webroot/i18n.js; other languages live in app/src/main/assets/webroot/i18n/{zh,zh-tw,vi,ru}.js. For i18n.js conflicts, always keep HEAD's split structure and only merge new English keys.
 - Flat Xray-core outbound settings schema (no legacy settings.vnext or settings.servers).
 - Custom TPROXY engine (native/jni/service/tproxy.c, rootEngine === "tproxy").
 - MV_XRAY_UID=9999 and MV_XRAY_BPF_GID=999909999.
 - Kernel sysctl tuning (BBR+fq, PLPMTUD, ECN, QUIC buffers), RFC 5482 tcpUserTimeout, RFC 8767 serveStale, screen-off zero-wakeup OomGuard/TrafficMeter.
 
-Resolve merge conflicts and fix verification errors cleanly.
+For EACH numbered conflict hunk below, produce the exact merged replacement text (without any conflict markers).
+Return ONLY valid JSON:
+{"summary": "short summary", "cannot_fix": false, "resolutions": [{"index": 0, "replacement": "..."}]}"""
+
+SYSTEM_FIX = """You are a senior engineer maintaining gnadgnaoh/Magic_V2Ray (branch personal).
+Fix the reported verification error cleanly. Keep all personal customizations (flat Xray-core settings, TPROXY, split i18n, MV_XRAY_UID=9999).
 Return ONLY valid JSON:
 {"summary": "short summary", "cannot_fix": false, "edits": [{"path": "relative/path", "content": "full updated file content"}]}
-Never edit files inside .github/. If unsafe or ambiguous, set cannot_fix=true."""
+Never edit files inside .github/. If unsafe, set cannot_fix=true."""
 
 
 def run(cmd):
@@ -82,7 +95,7 @@ def verify(xray_bin):
     return True, "ok"
 
 
-def call_ai(prompt, url, key, models):
+def call_ai(system_prompt, user_prompt, url, key, models):
     dropped = set()
     last_err = None
     for model in models:
@@ -90,8 +103,8 @@ def call_ai(prompt, url, key, models):
             payload = {
                 "model": model,
                 "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
                 ],
                 "response_format": {"type": "json_object"},
             }
@@ -133,6 +146,71 @@ def safe_write(rel_path, content):
     return True
 
 
+def resolve_file_hunks(rel_path, url, key, models):
+    # Special fast-path: keep HEAD's split i18n.js cleanly without giant diff
+    if rel_path == "app/src/main/assets/webroot/i18n.js":
+        run(["git", "checkout", "--ours", "--", rel_path])
+        run(["git", "add", rel_path])
+        return "Kept split English-only i18n.js structure"
+
+    fp = ROOT / rel_path
+    if not fp.is_file():
+        return None
+    text = fp.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    matches = list(HUNK_RE.finditer(text))
+    if not matches:
+        run(["git", "add", rel_path])
+        return "No conflict markers found"
+
+    lines_total = text.splitlines(keepends=True)
+    hunks_payload = []
+    for i, m in enumerate(matches):
+        before = text[:m.start()].splitlines()[-15:]
+        after = text[m.end():].splitlines()[:15]
+        hunks_payload.append(
+            f"### Hunk {i}\n"
+            f"Context before:\n```\n" + "\n".join(before) + "\n```\n"
+            f"HEAD (ours):\n```\n{m.group(1)}```\n"
+            f"UPSTREAM (theirs):\n```\n{m.group(2)}```\n"
+            f"Context after:\n```\n" + "\n".join(after) + "\n```\n"
+        )
+
+    # Batch hunks in groups of at most 5 so each request stays tiny and fast
+    repl_map = {}
+    summary_parts = []
+    for start in range(0, len(hunks_payload), 5):
+        chunk = hunks_payload[start:start + 5]
+        prompt = f"File: `{rel_path}` ({len(lines_total)} lines total)\n\n" + "\n".join(chunk)
+        res = call_ai(SYSTEM_HUNK, prompt, url, key, models)
+        if res.get("cannot_fix"):
+            raise RuntimeError(f"AI cannot_fix on {rel_path}: {res.get('summary', '')}")
+        if res.get("summary"):
+            summary_parts.append(res["summary"])
+        for item in res.get("resolutions") or []:
+            idx = item.get("index")
+            rep = item.get("replacement")
+            if isinstance(idx, int) and isinstance(rep, str):
+                repl_map[idx] = rep
+
+    parts = []
+    cursor = 0
+    for i, m in enumerate(matches):
+        parts.append(text[cursor:m.start()])
+        if i not in repl_map:
+            raise RuntimeError(f"AI omitted resolution for hunk {i} in {rel_path}")
+        rep = repl_map[i].replace("\r\n", "\n")
+        if rep and not rep.endswith("\n"):
+            rep += "\n"
+        parts.append(rep)
+        cursor = m.end()
+    parts.append(text[cursor:])
+    merged = "".join(parts)
+    if not safe_write(rel_path, merged):
+        raise RuntimeError(f"Refused unsafe write: {rel_path}")
+    run(["git", "add", rel_path])
+    return "; ".join(summary_parts) or f"Resolved {len(matches)} hunk(s)"
+
+
 def main():
     xray_bin = sys.argv[1] if len(sys.argv) > 1 else ""
     key = os.environ.get("AI_API_KEY", "").strip()
@@ -146,66 +224,65 @@ def main():
     touched = set()
     summaries = []
 
-    for rnd in range(1, MAX_ROUNDS + 1):
-        conflicts = conflict_files()
-        touched.update(conflicts)
-        ok, err_text = verify(xray_bin)
-        if ok and not conflicts:
-            break
+    # Phase 1: resolve every conflicted file hunk-by-hunk
+    conflicts = conflict_files()
+    for rel in conflicts:
+        touched.add(rel)
+        print(f"AI resolving hunks in {rel}...")
+        try:
+            s = resolve_file_hunks(rel, url, key, models)
+            print(f"  -> {s}")
+            summaries.append(f"- `{rel}`: {s}")
+        except Exception as e:
+            print(f"AI hunk resolution failed for {rel}: {e}")
+            return 1
 
-        targets = list(dict.fromkeys(conflicts))[:6]
-        if not targets:
-            for m in re.finditer(r"(app/src/main/assets/webroot/[A-Za-z0-9_./-]+\.js)", err_text):
-                p = m.group(1)
-                if p not in targets and (ROOT / p).is_file():
-                    targets.append(p)
+    # Phase 2: verify and heal any remaining syntax / i18n / xray -test errors
+    for rnd in range(1, MAX_ROUNDS + 1):
+        ok, err_text = verify(xray_bin)
+        if ok and not conflict_files():
+            break
+        targets = []
+        for m in re.finditer(r"(app/src/main/assets/webroot/[A-Za-z0-9_./-]+\.js)", err_text):
+            p = m.group(1)
+            if p not in targets and (ROOT / p).is_file():
+                targets.append(p)
         if not targets and "test-helper-xray.js" in err_text:
             targets.append("app/src/main/assets/webroot/helper.js")
         if not targets:
-            print("No editable target files found:\n" + err_text[:2000])
+            print("Verification failed with no editable target:\n" + err_text[:3000])
             return 1
 
-        blobs = []
-        for p in targets[:5]:
-            fp = ROOT / p
-            if fp.is_file():
-                txt = fp.read_text(encoding="utf-8", errors="replace")
-                if len(txt) <= 120000:
-                    blobs.append(f"=== FILE: {p} ===\n{txt}\n")
-
-        prompt = (
-            f"Round {rnd}/{MAX_ROUNDS}.\n"
-            f"Conflicted files: {conflicts}\n\n"
-            f"Verification output:\n{err_text}\n\n"
-            "Files:\n" + "\n".join(blobs)
-        )
-        print(f"AI heal round {rnd}/{MAX_ROUNDS}: targets={targets[:5]}")
+        fp = ROOT / targets[0]
+        txt = fp.read_text(encoding="utf-8", errors="replace")
+        if len(txt) > 150000:
+            print(f"File too large for full-file AI fix: {targets[0]}")
+            return 1
+        prompt = f"Round {rnd}/{MAX_ROUNDS}.\nError:\n{err_text}\n\n=== FILE: {targets[0]} ===\n{txt}\n"
+        print(f"AI error-fix round {rnd}/{MAX_ROUNDS}: {targets[0]}")
         try:
-            res = call_ai(prompt, url, key, models)
+            res = call_ai(SYSTEM_FIX, prompt, url, key, models)
         except Exception as e:
             print(f"AI call failed: {e}")
             return 1
-
         if res.get("cannot_fix"):
             print("AI reported cannot_fix:", res.get("summary", ""))
             return 1
-
         edits = res.get("edits") or []
         if not edits:
             print("AI returned no edits:", res.get("summary", ""))
             return 1
-
         for ed in edits:
             p = ed.get("path", "").replace("\\", "/")
             c = ed.get("content")
             if p and isinstance(c, str) and safe_write(p, c):
                 run(["git", "add", p])
                 touched.add(p)
-        summaries.append(f"- Round {rnd}: {res.get('summary', 'updated files')}")
+        summaries.append(f"- Round {rnd} fix: {res.get('summary', 'updated')}")
 
     ok, err_text = verify(xray_bin)
     if not ok or conflict_files():
-        print("Verification still failing after AI rounds:\n" + err_text[:3000])
+        print("Verification still failing after AI heal:\n" + err_text[:3000])
         return 1
 
     mode = "pr" if (touched & SENSITIVE_FILES) else "direct"
