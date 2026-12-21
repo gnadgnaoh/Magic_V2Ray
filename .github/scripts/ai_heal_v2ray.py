@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """Autonomous AI fixer for gnadgnaoh/Magic_V2Ray upstream syncs (Hybrid Safe mode).
 
-Features (aligned with morphe-patches-private/scripts/ai_fix.py):
-- Hardened LLMClient: temperature=0, max_tokens, reasoning_effort=low, HTTP_TIMEOUT=90,
-  AI_MAX_SECONDS=480 deadline, progressive HTTP 400 fallback, quota-aware HTTP 429
-  skip, exponential HTTP 5xx retry, /models fallback discovery, token & latency logging.
-- 0-token deterministic i18n.js merge: keeps HEAD's split English-only lazy-load
-  structure and copies any new single-line English keys from upstream/main.
-- Delete/modify (DD/UD/DU) unmerged file handling before hunk resolution.
-- Hunk-by-hunk conflict resolution per file (batches of 5).
-- Surgical Phase 2 error-fix: extracts ±25-line snippets (capped at 6000 chars) and
-  applies exact-once search/replace edits (saves 80-95% tokens vs full-file rewrite).
+Features (senior-engineer commit-aware + cross-file 1-shot batching):
+- Commit-aware context: includes `git log --oneline -n 20 HEAD..upstream/main` so AI
+  knows the intent of every upstream commit and avoids re-porting features already on HEAD.
+- 0-token deterministic i18n.js merge & DD/UD/DU unmerged entry handling.
+- Cross-file 1-shot hunk batching: resolves up to 10 hunks / 18,000 chars across ALL
+  conflicted files in a single API call instead of sequential file-by-file calls.
+- Tight fast LLMClient: HTTP_TIMEOUT=60, MAX_SECONDS=300, 5xx retries (3, 8), max 2
+  discovered fallback models, quota-aware 429 skip, progressive 400 fallback, token logging.
+- Surgical Phase 2 error-fix: ±25-line snippets (capped at 6000 chars) + exact-once search/replace.
 - Native C syntax verification via `gcc -fsyntax-only` for touched service/*.c files.
 
 Safety rule:
@@ -36,11 +35,13 @@ from pathlib import Path
 
 ROOT = Path.cwd().resolve()
 MAX_ROUNDS = int(os.environ.get("AI_MAX_ROUNDS", "3"))
-HTTP_TIMEOUT = int(os.environ.get("AI_HTTP_TIMEOUT", "90"))
-MAX_SECONDS = int(os.environ.get("AI_MAX_SECONDS", "480"))
+HTTP_TIMEOUT = int(os.environ.get("AI_HTTP_TIMEOUT", "60"))
+MAX_SECONDS = int(os.environ.get("AI_MAX_SECONDS", "300"))
 EFFORT = os.environ.get("AI_REASONING_EFFORT", "low").strip()
 MAX_TOKENS = int(os.environ.get("AI_MAX_TOKENS", "4096"))
 SNIPPET_CAP = 6000
+BATCH_MAX_HUNKS = 10
+BATCH_MAX_CHARS = 18000
 
 SENSITIVE_FILES = {
     "native/jni/service/tproxy.c",
@@ -76,9 +77,10 @@ Customizations to PRESERVE:
 - MV_XRAY_UID=9999 and MV_XRAY_BPF_GID=999909999.
 - Kernel sysctl tuning (BBR+fq, PLPMTUD, ECN, QUIC buffers), RFC 5482 tcpUserTimeout, RFC 8767 serveStale, screen-off zero-wakeup OomGuard/TrafficMeter.
 
-For EACH numbered conflict hunk below, produce the exact merged replacement text (without any conflict markers).
+Use the upstream commit log to understand the intent of every change. Avoid duplicating features already present on HEAD.
+For EACH numbered conflict hunk (`id`), produce the exact merged replacement text (without conflict markers).
 Return ONLY valid JSON:
-{"summary": "short summary", "cannot_fix": false, "resolutions": [{"index": 0, "replacement": "..."}]}"""
+{"summary": "short summary", "cannot_fix": false, "resolutions": [{"id": 0, "replacement": "..."}]}"""
 
 SYSTEM_FIX = """You are a senior engineer maintaining gnadgnaoh/Magic_V2Ray (branch personal).
 Fix the reported verification error cleanly using minimal search/replace edits.
@@ -163,7 +165,7 @@ def rank_discovered_models(ids, tried):
         nums = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", i)[:2]] or [0]
         return (not re.search(r"flash|helium|hydrogen|sonnet", i), ("preview" in i or "exp" in i), -nums[0], i)
 
-    return sorted(ok, key=rank)[:6]
+    return sorted(ok, key=rank)[:2]
 
 
 class LLMClient:
@@ -269,15 +271,15 @@ class LLMClient:
                         log(f"AI fixer: {name} quota exhausted (429), skipping{snippet}")
                         return None
                     if attempt == 0:
-                        wait = 15
+                        wait = 10
                     else:
                         self.exhausted_models.add(name)
                         wait = None
                 elif code in (500, 502, 503, 504):
-                    waits = (5, 15, None)
+                    waits = (3, 8, None)
                     wait = waits[attempt] if attempt < len(waits) else None
                 elif code is None:
-                    wait = 5 if attempt == 0 else None
+                    wait = 3 if attempt == 0 else None
                 else:
                     wait = None
                 log(f"AI fixer: {name} failed: {e}{snippet}" + (f", retrying in {wait}s" if wait else ""))
@@ -292,7 +294,7 @@ class LLMClient:
                 self.url.rsplit("/chat/completions", 1)[0] + "/models",
                 headers={"Authorization": f"Bearer {self.key}"},
             )
-            with urllib.request.urlopen(req, timeout=45) as r:
+            with urllib.request.urlopen(req, timeout=30) as r:
                 ids = [m.get("id", "") for m in json.load(r).get("data", [])]
         except Exception as e:  # noqa: BLE001
             log(f"AI fixer: cannot list models: {e}")
@@ -346,6 +348,13 @@ def conflict_files():
     return [line.strip() for line in r.stdout.splitlines() if line.strip()]
 
 
+def upstream_commit_log():
+    r = run(["git", "log", "--oneline", "-n", "20", "HEAD..upstream/main"])
+    if r.returncode == 0 and r.stdout.strip():
+        return r.stdout.strip()
+    return "(no upstream commit summary available)"
+
+
 def handle_delete_modify_conflicts(touched, summaries):
     """Resolve DD/UD/DU unmerged entries deterministically without AI tokens."""
     r = run(["git", "status", "--porcelain"])
@@ -362,14 +371,12 @@ def handle_delete_modify_conflicts(touched, summaries):
             log("  " + msg)
             summaries.append(msg)
         elif xy == "UD":
-            # Upstream deleted, HEAD modified -> preserve our modification
             run(["git", "add", "--", path])
             touched.add(path)
             msg = f"- `{path}`: upstream deleted, kept HEAD version"
             log("  " + msg)
             summaries.append(msg)
         elif xy == "DU":
-            # HEAD deleted, upstream modified -> preserve our deletion
             run(["git", "rm", "-f", "--", path])
             touched.add(path)
             msg = f"- `{path}`: HEAD deleted, kept deletion"
@@ -378,7 +385,6 @@ def handle_delete_modify_conflicts(touched, summaries):
 
 
 def _find_en_block(text):
-    """Return (open_brace_idx, close_brace_idx) for the `en: { ... }` object block."""
     m = re.search(r"\ben\s*:\s*\{", text)
     if not m:
         return None
@@ -520,10 +526,8 @@ def verify(xray_bin, touched):
 
 
 def _extract_snippet_blocks(err_text):
-    """Extract ±25-line snippets around error locations (capped at SNIPPET_CAP chars)."""
     by_file = {}
     order = []
-    # Match node --check / gcc / generic file:line
     for m in re.finditer(r"((?:app|native)/[A-Za-z0-9_./-]+\.(?:js|c|h)):(\d+)", err_text):
         p, ln = m.group(1), int(m.group(2))
         if (ROOT / p).is_file():
@@ -531,7 +535,6 @@ def _extract_snippet_blocks(err_text):
                 order.append(p)
                 by_file[p] = []
             by_file[p].append(ln)
-    # Match file paths without line numbers
     if not order:
         for m in re.finditer(r"((?:app/src/main/assets/webroot|native/jni/service)/[A-Za-z0-9_./-]+\.(?:js|c|h))", err_text):
             p = m.group(1)
@@ -560,7 +563,6 @@ def _extract_snippet_blocks(err_text):
                 else:
                     ranges.append((lo, hi))
         elif p.endswith("helper.js") and "test-helper-xray.js" in err_text:
-            # Find the relevant outbound/inbound builder matching error keywords
             kws = [k for k in ("vless", "vmess", "trojan", "shadowsocks", "socks", "http", "dokodemo", "freedom", "dns") if k in err_text.lower()]
             hit_lines = []
             for idx, line in enumerate(lines, start=1):
@@ -594,64 +596,96 @@ def _extract_snippet_blocks(err_text):
     return order, "\n".join(blocks)
 
 
-def resolve_file_hunks(rel_path, client):
-    if rel_path == "app/src/main/assets/webroot/i18n.js":
-        return merge_i18n_deterministic(rel_path)
+def resolve_all_conflicts_batched(conflicts, client, touched, summaries):
+    """Collect ALL hunks across conflicted files and resolve in cross-file 1-shot batches."""
+    file_states = {}
+    all_items = []
+    commit_ctx = upstream_commit_log()
 
-    fp = ROOT / rel_path
-    if not fp.is_file():
-        return None
-    text = fp.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
-    matches = list(HUNK_RE.finditer(text))
-    if not matches:
-        run(["git", "add", rel_path])
-        return "No conflict markers found"
+    for rel in conflicts:
+        touched.add(rel)
+        if rel == "app/src/main/assets/webroot/i18n.js":
+            msg = merge_i18n_deterministic(rel)
+            log(f"  -> {msg}")
+            summaries.append(f"- `{rel}`: {msg}")
+            continue
+        fp = ROOT / rel
+        if not fp.is_file():
+            continue
+        text = fp.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        matches = list(HUNK_RE.finditer(text))
+        if not matches:
+            run(["git", "add", rel])
+            summaries.append(f"- `{rel}`: no conflict markers found")
+            continue
+        file_states[rel] = (text, matches)
+        for local_idx, m in enumerate(matches):
+            before = text[: m.start()].splitlines()[-12:]
+            after = text[m.end() :].splitlines()[:12]
+            gid = len(all_items)
+            payload = (
+                f"### Hunk id={gid} | file=`{rel}` (hunk {local_idx + 1}/{len(matches)})\n"
+                f"Context before:\n```\n" + "\n".join(before) + "\n```\n"
+                f"HEAD (ours):\n```\n{m.group(1)}```\n"
+                f"UPSTREAM (theirs):\n```\n{m.group(2)}```\n"
+                f"Context after:\n```\n" + "\n".join(after) + "\n```\n"
+            )
+            all_items.append((gid, rel, local_idx, payload))
 
-    lines_total = text.splitlines(keepends=True)
-    hunks_payload = []
-    for i, m in enumerate(matches):
-        before = text[: m.start()].splitlines()[-15:]
-        after = text[m.end() :].splitlines()[:15]
-        hunks_payload.append(
-            f"### Hunk {i}\n"
-            f"Context before:\n```\n" + "\n".join(before) + "\n```\n"
-            f"HEAD (ours):\n```\n{m.group(1)}```\n"
-            f"UPSTREAM (theirs):\n```\n{m.group(2)}```\n"
-            f"Context after:\n```\n" + "\n".join(after) + "\n```\n"
+    if not all_items:
+        return
+
+    # Pack hunks across files up to BATCH_MAX_HUNKS / BATCH_MAX_CHARS per API call
+    batches = []
+    cur_batch, cur_chars = [], 0
+    for item in all_items:
+        sz = len(item[3])
+        if cur_batch and (len(cur_batch) >= BATCH_MAX_HUNKS or cur_chars + sz > BATCH_MAX_CHARS):
+            batches.append(cur_batch)
+            cur_batch, cur_chars = [], 0
+        cur_batch.append(item)
+        cur_chars += sz
+    if cur_batch:
+        batches.append(cur_batch)
+
+    repl_by_gid = {}
+    log(f"AI resolving {len(all_items)} hunk(s) across {len(file_states)} file(s) in {len(batches)} batch(es)...")
+    for b_idx, batch in enumerate(batches, start=1):
+        prompt = (
+            f"## Upstream Commits Being Merged\n```\n{commit_ctx}\n```\n\n"
+            f"## Conflict Hunks (batch {b_idx}/{len(batches)})\n"
+            + "\n".join(x[3] for x in batch)
         )
-
-    repl_map = {}
-    summary_parts = []
-    for start in range(0, len(hunks_payload), 5):
-        chunk = hunks_payload[start : start + 5]
-        prompt = f"File: `{rel_path}` ({len(lines_total)} lines total)\n\n" + "\n".join(chunk)
         res = client.chat_json(SYSTEM_HUNK, prompt)
         if res.get("cannot_fix"):
-            raise RuntimeError(f"AI cannot_fix on {rel_path}: {res.get('summary', '')}")
+            raise RuntimeError(f"AI cannot_fix: {res.get('summary', '')}")
         if res.get("summary"):
-            summary_parts.append(res["summary"])
-        for item in res.get("resolutions") or []:
-            idx = item.get("index")
-            rep = item.get("replacement")
-            if isinstance(idx, int) and isinstance(rep, str):
-                repl_map[idx] = rep
+            summaries.append(f"- Batch {b_idx}: {res['summary']}")
+        for entry in res.get("resolutions") or []:
+            eid = entry.get("id", entry.get("index"))
+            rep = entry.get("replacement")
+            if isinstance(eid, int) and isinstance(rep, str):
+                repl_by_gid[eid] = rep
 
-    parts = []
-    cursor = 0
-    for i, m in enumerate(matches):
-        parts.append(text[cursor : m.start()])
-        if i not in repl_map:
-            raise RuntimeError(f"AI omitted resolution for hunk {i} in {rel_path}")
-        rep = repl_map[i].replace("\r\n", "\n")
-        if rep and not rep.endswith("\n"):
-            rep += "\n"
-        parts.append(rep)
-        cursor = m.end()
-    parts.append(text[cursor:])
-    if not safe_write(rel_path, "".join(parts)):
-        raise RuntimeError(f"Refused unsafe write: {rel_path}")
-    run(["git", "add", rel_path])
-    return "; ".join(summary_parts) or f"Resolved {len(matches)} hunk(s)"
+    # Apply replacements back to each file
+    for rel, (text, matches) in file_states.items():
+        parts = []
+        cursor = 0
+        for local_idx, m in enumerate(matches):
+            gid = next(x[0] for x in all_items if x[1] == rel and x[2] == local_idx)
+            if gid not in repl_by_gid:
+                raise RuntimeError(f"AI omitted resolution for hunk id={gid} in {rel}")
+            rep = repl_by_gid[gid].replace("\r\n", "\n")
+            if rep and not rep.endswith("\n"):
+                rep += "\n"
+            parts.append(text[cursor : m.start()])
+            parts.append(rep)
+            cursor = m.end()
+        parts.append(text[cursor:])
+        if not safe_write(rel, "".join(parts)):
+            raise RuntimeError(f"Refused unsafe write: {rel}")
+        run(["git", "add", rel])
+        log(f"  -> resolved {rel} ({len(matches)} hunk(s))")
 
 
 def main():
@@ -669,22 +703,16 @@ def main():
     touched = set()
     summaries = []
 
-    # Phase 0: handle DD/UD/DU unmerged entries without AI tokens
     handle_delete_modify_conflicts(touched, summaries)
 
-    # Phase 1: resolve every conflicted file hunk-by-hunk (i18n.js uses 0-token merge)
-    for rel in conflict_files():
-        touched.add(rel)
-        log(f"AI resolving hunks in {rel}...")
+    conflicts = conflict_files()
+    if conflicts:
         try:
-            s = resolve_file_hunks(rel, client)
-            log(f"  -> {s}")
-            summaries.append(f"- `{rel}`: {s}")
+            resolve_all_conflicts_batched(conflicts, client, touched, summaries)
         except Exception as e:  # noqa: BLE001
-            log(f"AI hunk resolution failed for {rel}: {e}")
+            log(f"AI batched hunk resolution failed: {e}")
             return 1
 
-    # Phase 2: verify and heal any remaining syntax / i18n / C / xray -test errors via snippets
     for rnd in range(1, MAX_ROUNDS + 1):
         if time.monotonic() - start_time >= MAX_SECONDS:
             log(f"AI fixer: wall-clock deadline ({MAX_SECONDS}s) reached.")

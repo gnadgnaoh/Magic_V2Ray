@@ -34,6 +34,8 @@ jobs:
       XRAY_BRANCH: huskydg/xhuskydg
       BPF_URL: https://github.com/Asterisk4Magisk/bpf2socks.git
       BPF_BRANCH: main
+      CURL_URL: https://github.com/vincentng295/curl-android-build.git
+      BUSYBOX_URL: https://github.com/topjohnwu/ndk-busybox.git
       TARGET_BRANCH: personal
       AI_API_KEY: ${{ secrets.AI_API_KEY }}
       AI_API_URL: ${{ vars.AI_API_URL || secrets.AI_API_URL }}
@@ -65,7 +67,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # 1. Check all 3 upstream sources
+          # 1. Check all upstream sources (app, submodules & external Gradle/Android deps)
           git fetch --no-tags "$UPSTREAM_URL" "${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"
           app_ahead=$(git rev-list --count "HEAD..upstream/${UPSTREAM_BRANCH}")
 
@@ -79,12 +81,28 @@ jobs:
           bpf_changed=0
           [ -n "$new_bpf" ] && [ "$new_bpf" != "$cur_bpf" ] && bpf_changed=1
 
-          if [ "$app_ahead" -eq 0 ] && [ "$xray_changed" -eq 0 ] && [ "$bpf_changed" -eq 0 ]; then
-            echo "All upstreams (Magic_V2Ray, Xray-core, bpf2socks) are up to date."
+          cur_curl=$(git ls-tree HEAD native/curl | awk '{print $3}')
+          new_curl=$(git ls-remote "$CURL_URL" HEAD | awk '{print $1}' || true)
+          curl_changed=0
+          [ -n "$new_curl" ] && [ "$new_curl" != "$cur_curl" ] && curl_changed=1
+
+          cur_busybox=$(git ls-tree HEAD native/busybox | awk '{print $3}')
+          new_busybox=$(git ls-remote "$BUSYBOX_URL" HEAD | awk '{print $1}' || true)
+          busybox_changed=0
+          [ -n "$new_busybox" ] && [ "$new_busybox" != "$cur_busybox" ] && busybox_changed=1
+
+          deps_summary=$(python3 .github/scripts/check_deps.py || true)
+          deps_changed=0
+          if [ -n "$deps_summary" ] && ! git diff --quiet -- app/build.gradle gradle/wrapper/gradle-wrapper.properties; then
+            deps_changed=1
+          fi
+
+          if [ "$app_ahead" -eq 0 ] && [ "$xray_changed" -eq 0 ] && [ "$bpf_changed" -eq 0 ] && [ "$curl_changed" -eq 0 ] && [ "$busybox_changed" -eq 0 ] && [ "$deps_changed" -eq 0 ]; then
+            echo "All upstreams (Magic_V2Ray, Xray-core, bpf2socks, curl, busybox, Gradle/Android deps) are up to date."
             exit 0
           fi
 
-          echo "Updates found: app_ahead=${app_ahead}, xray_changed=${xray_changed}, bpf_changed=${bpf_changed}"
+          echo "Updates found: app_ahead=${app_ahead}, xray=${xray_changed}, bpf=${bpf_changed}, curl=${curl_changed}, busybox=${busybox_changed}, deps=${deps_changed} (${deps_summary})"
 
           changes_desc=()
           ai_mode="direct"
@@ -147,7 +165,7 @@ jobs:
             fi
           fi
 
-          # 3. Bump submodules when newer commits exist
+          # 3. Bump submodules & external deps when newer versions exist
           if [ "$xray_changed" -eq 1 ]; then
             (cd core/xray-core && git fetch origin "$XRAY_BRANCH" && git checkout "$new_xray")
             git add core/xray-core
@@ -157,6 +175,20 @@ jobs:
             (cd native/bpf2socks && git fetch origin "$BPF_BRANCH" && git checkout "$new_bpf")
             git add native/bpf2socks
             changes_desc+=("bpf2socks ${new_bpf::8}")
+          fi
+          if [ "$curl_changed" -eq 1 ]; then
+            (cd native/curl && git fetch origin "$new_curl" && git checkout "$new_curl") || (cd native/curl && git fetch origin && git checkout "$new_curl")
+            git add native/curl
+            changes_desc+=("curl ${new_curl::8}")
+          fi
+          if [ "$busybox_changed" -eq 1 ]; then
+            (cd native/busybox && git fetch origin "$new_busybox" && git checkout "$new_busybox") || (cd native/busybox && git fetch origin && git checkout "$new_busybox")
+            git add native/busybox
+            changes_desc+=("busybox ${new_busybox::8}")
+          fi
+          if [ "$deps_changed" -eq 1 ]; then
+            git add app/build.gradle gradle/wrapper/gradle-wrapper.properties
+            changes_desc+=("deps(${deps_summary})")
           fi
 
           # 4. Build host Xray binary for config schema smoke test (`xray run -test`)
@@ -221,6 +253,7 @@ jobs:
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             echo "Dry run succeeded: all checks & xray run -test smoke tests passed."
             git merge --abort 2>/dev/null || true
+            git reset --hard HEAD
             exit 0
           fi
 
