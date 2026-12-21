@@ -5,7 +5,7 @@
 //   maxConcurrentTry - max simultaneous connection attempts
 //   tryDelayMs       - delay before starting the next attempt
 const FREEDOM_HAPPY_EYEBALLS = {
-    interleave: 2,
+    interleave: 1,
     maxConcurrentTry: 4,
     tryDelayMs: 250
 };

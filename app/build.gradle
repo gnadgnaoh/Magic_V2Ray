@@ -92,7 +92,7 @@ dependencies {
     // Persistent root shells instead of one `su` process per command.
     implementation 'com.github.topjohnwu.libsu:core:6.0.0'
     // ProxyController: route the provider mini browser through the engine's SOCKS inbound.
-    implementation 'androidx.webkit:webkit:1.12.1'
+    implementation 'androidx.webkit:webkit:1.18.0'
     // Share proxy via Shizuku (non-root hotspot sharing)
     // androidx.annotation is annotations only (nothing at runtime): excluded, androidx.webkit brings what it needs.
     implementation('dev.rikka.shizuku:api:13.1.5') { exclude group: 'androidx.annotation' }
@@ -101,7 +101,7 @@ dependencies {
     // CHECK the tag exists on JitPack when you sync; 3.1.1 is the one the pairing issue #40 was reported against.
     implementation 'com.github.MuntashirAkon:libadb-android:3.1.1'
     // libadb's same-device pairing needs the hidden Conscrypt.exportKeyingMaterial (see HiddenApi.java).
-    implementation 'org.lsposed.hiddenapibypass:hiddenapibypass:4.3'
+    implementation 'org.lsposed.hiddenapibypass:hiddenapibypass:6.2'
 }
 
 // The APK doubles as a flashable module zip (rename .apk -> .zip). Magisk,
