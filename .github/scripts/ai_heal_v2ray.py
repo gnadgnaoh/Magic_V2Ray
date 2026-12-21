@@ -354,6 +354,9 @@ def conflict_files():
 
 
 def upstream_commit_log():
+    r_cp = run(["git", "log", "-1", "--oneline", "CHERRY_PICK_HEAD"])
+    if r_cp.returncode == 0 and r_cp.stdout.strip():
+        return r_cp.stdout.strip()
     r = run(["git", "log", "--oneline", "-n", "20", "HEAD..upstream/main"])
     if r.returncode == 0 and r.stdout.strip():
         return r.stdout.strip()
@@ -426,8 +429,13 @@ def merge_i18n_deterministic(rel_path):
         run(["git", "add", rel_path])
         return "Kept split i18n.js (missing on disk)"
     ours = fp.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
-    up_r = run(["git", "show", f"upstream/main:{rel_path}"])
-    if up_r.returncode != 0 or not up_r.stdout:
+    up_r = None
+    for ref in ("CHERRY_PICK_HEAD", "MERGE_HEAD", "upstream/main"):
+        cand = run(["git", "show", f"{ref}:{rel_path}"])
+        if cand.returncode == 0 and cand.stdout:
+            up_r = cand
+            break
+    if up_r is None:
         run(["git", "add", rel_path])
         return "Kept split English-only i18n.js (no upstream copy)"
     theirs = up_r.stdout.replace("\r\n", "\n")
