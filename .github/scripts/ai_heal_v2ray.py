@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """Autonomous AI fixer for gnadgnaoh/Magic_V2Ray upstream syncs (Hybrid Safe mode).
 
-Uses hunk-by-hunk resolution per file so even 10,000-line files (main.js, helper.js)
-resolve in a few seconds without HTTP timeouts or accidental truncation.
-
-Secrets (OpenAI-compatible chat/completions):
-  AI_API_KEY, AI_API_URL, AI_MODEL (comma-separated fallback models supported).
+Features (aligned with morphe-patches-private/scripts/ai_fix.py):
+- Hardened LLMClient: temperature=0, max_tokens, reasoning_effort=low, HTTP_TIMEOUT=90,
+  AI_MAX_SECONDS=480 deadline, progressive HTTP 400 fallback, quota-aware HTTP 429
+  skip, exponential HTTP 5xx retry, /models fallback discovery, token & latency logging.
+- 0-token deterministic i18n.js merge: keeps HEAD's split English-only lazy-load
+  structure and copies any new single-line English keys from upstream/main.
+- Delete/modify (DD/UD/DU) unmerged file handling before hunk resolution.
+- Hunk-by-hunk conflict resolution per file (batches of 5).
+- Surgical Phase 2 error-fix: extracts ±25-line snippets (capped at 6000 chars) and
+  applies exact-once search/replace edits (saves 80-95% tokens vs full-file rewrite).
+- Native C syntax verification via `gcc -fsyntax-only` for touched service/*.c files.
 
 Safety rule:
   Writes `.git/ai-mode` = "pr" if ANY sensitive root-network file is conflicted or edited
   (tproxy.c, routing.c, bpf.c, iface.c, xray.c, ipt.c, netlink.c), otherwise "direct".
 
 Exit codes:
-  0 = conflicts resolved & JS/i18n/xray-smoke verification passed
+  0 = conflicts resolved & JS/i18n/C/xray-smoke verification passed
   1 = AI ran but could not fix
   2 = AI secrets are not configured (caller falls back to opening an Issue)
 """
@@ -20,6 +26,7 @@ Exit codes:
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -29,8 +36,11 @@ from pathlib import Path
 
 ROOT = Path.cwd().resolve()
 MAX_ROUNDS = int(os.environ.get("AI_MAX_ROUNDS", "3"))
-TIMEOUT = int(os.environ.get("AI_HTTP_TIMEOUT", "180"))
-EFFORT = os.environ.get("AI_REASONING_EFFORT", "medium").strip()
+HTTP_TIMEOUT = int(os.environ.get("AI_HTTP_TIMEOUT", "90"))
+MAX_SECONDS = int(os.environ.get("AI_MAX_SECONDS", "480"))
+EFFORT = os.environ.get("AI_REASONING_EFFORT", "low").strip()
+MAX_TOKENS = int(os.environ.get("AI_MAX_TOKENS", "4096"))
+SNIPPET_CAP = 6000
 
 SENSITIVE_FILES = {
     "native/jni/service/tproxy.c",
@@ -47,9 +57,20 @@ HUNK_RE = re.compile(
     flags=re.MULTILINE | re.DOTALL,
 )
 
+QUOTA_MARKERS = (
+    "limit: 0",
+    "per_day",
+    "daily",
+    "insufficient_quota",
+    "quota exceeded",
+    "resource_exhausted",
+    "exhausted",
+    "billing",
+)
+
 SYSTEM_HUNK = """You are a senior engineer maintaining the personal fork gnadgnaoh/Magic_V2Ray (branch personal).
 Customizations to PRESERVE:
-- Split lazy-loaded i18n: English ONLY in app/src/main/assets/webroot/i18n.js; other languages live in app/src/main/assets/webroot/i18n/{zh,zh-tw,vi,ru}.js. For i18n.js conflicts, always keep HEAD's split structure and only merge new English keys.
+- Split lazy-loaded i18n: English ONLY in app/src/main/assets/webroot/i18n.js; other languages live in app/src/main/assets/webroot/i18n/{zh,zh-tw,vi,ru}.js.
 - Flat Xray-core outbound settings schema (no legacy settings.vnext or settings.servers).
 - Custom TPROXY engine (native/jni/service/tproxy.c, rootEngine === "tproxy").
 - MV_XRAY_UID=9999 and MV_XRAY_BPF_GID=999909999.
@@ -60,14 +81,264 @@ Return ONLY valid JSON:
 {"summary": "short summary", "cannot_fix": false, "resolutions": [{"index": 0, "replacement": "..."}]}"""
 
 SYSTEM_FIX = """You are a senior engineer maintaining gnadgnaoh/Magic_V2Ray (branch personal).
-Fix the reported verification error cleanly. Keep all personal customizations (flat Xray-core settings, TPROXY, split i18n, MV_XRAY_UID=9999).
+Fix the reported verification error cleanly using minimal search/replace edits.
+Keep all personal customizations (flat Xray-core settings, TPROXY, split i18n, MV_XRAY_UID=9999).
 Return ONLY valid JSON:
-{"summary": "short summary", "cannot_fix": false, "edits": [{"path": "relative/path", "content": "full updated file content"}]}
-Never edit files inside .github/. If unsafe, set cannot_fix=true."""
+{"summary": "short summary", "cannot_fix": false, "edits": [{"path": "relative/path", "search": "exact unique text", "replace": "new text"}]}
+Each `search` MUST match exactly once in the target file. Never edit files inside .github/. If unsafe or insufficient context, set cannot_fix=true."""
+
+
+def log(msg):
+    print(msg, flush=True)
 
 
 def run(cmd):
     return subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True)
+
+
+def extract_json_object(text):
+    if not isinstance(text, str):
+        return None
+    s = text.strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)```", s, re.S | re.I)
+    if fence:
+        candidate = fence.group(1).strip()
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            s = candidate
+    try:
+        obj = json.loads(s)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    start = -1
+    depth = 0
+    in_str = False
+    escape = False
+    for idx, ch in enumerate(s):
+        if start == -1:
+            if ch == "{":
+                start = idx
+                depth = 1
+                in_str = False
+                escape = False
+            continue
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        obj = json.loads(s[start : idx + 1])
+                        if isinstance(obj, dict):
+                            return obj
+                    except json.JSONDecodeError:
+                        start = -1
+    return None
+
+
+def rank_discovered_models(ids, tried):
+    clean = [i.split("/", 1)[1] if i.startswith("models/") else i for i in ids]
+    skip = re.compile(
+        r"embed|image|tts|audio|live|vision|robotics|learnlm|gemma|aqa|imagen|veo|lite|nano|computer|argon"
+    )
+    tried_set = set(tried or ())
+    ok = [i for i in clean if re.match(r"(gemini|claude)", i) and not skip.search(i) and i not in tried_set]
+
+    def rank(i):
+        nums = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", i)[:2]] or [0]
+        return (not re.search(r"flash|helium|hydrogen|sonnet", i), ("preview" in i or "exp" in i), -nums[0], i)
+
+    return sorted(ok, key=rank)[:6]
+
+
+class LLMClient:
+    def __init__(self, key, url, models, start_time):
+        self.key = key
+        self.url = url
+        self.tried = models
+        self.start_time = start_time
+        self.discovered = None
+        self.active_model = None
+        self.exhausted_models = set()
+        self.dropped_opts = {}
+        self.last_http_code = None
+        self.total_calls = 0
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.total_tokens = 0
+
+    def _check_deadline(self):
+        if time.monotonic() - self.start_time >= MAX_SECONDS:
+            raise RuntimeError(f"wall-clock deadline ({MAX_SECONDS}s) reached")
+
+    def _ask_once(self, name, system_prompt, user_prompt):
+        self.last_http_code = None
+        dropped = self.dropped_opts.setdefault(name, set())
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        attempt = 0
+        while True:
+            self._check_deadline()
+            payload = {"model": name, "temperature": 0, "messages": messages}
+            if MAX_TOKENS > 0 and "max_tokens" not in dropped:
+                payload["max_tokens"] = MAX_TOKENS
+            if "response_format" not in dropped:
+                payload["response_format"] = {"type": "json_object"}
+            if EFFORT and "reasoning_effort" not in dropped:
+                payload["reasoning_effort"] = EFFORT
+            req = urllib.request.Request(
+                self.url,
+                data=json.dumps(payload).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.key}"},
+            )
+            t0 = time.monotonic()
+            log(f"AI fixer: asking {name}...")
+            try:
+                with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+                    data = json.load(resp)
+                choice = data["choices"][0]
+                finish_reason = choice.get("finish_reason") or "?"
+                content = choice["message"].get("content")
+                if isinstance(content, list):
+                    content = "\n".join(
+                        p.get("text", "") for p in content if isinstance(p, dict) and "text" in p
+                    )
+                if content is None:
+                    content = ""
+                usage = data.get("usage") or {}
+                pt = int(usage.get("prompt_tokens") or 0)
+                ct = int(usage.get("completion_tokens") or 0)
+                tt = int(usage.get("total_tokens") or (pt + ct))
+                self.total_calls += 1
+                self.prompt_tokens += pt
+                self.completion_tokens += ct
+                self.total_tokens += tt
+                elapsed = time.monotonic() - t0
+                log(f"AI fixer: answer of {name} ({elapsed:.1f}s, in={pt}, out={ct}, finish={finish_reason})")
+                obj = extract_json_object(content)
+                if obj is None:
+                    log(f"AI fixer: invalid JSON from {name} (len={len(content)}): {content[:200]!r}")
+                    return None
+                return obj
+            except Exception as e:  # noqa: BLE001
+                err_body = ""
+                if hasattr(e, "read"):
+                    try:
+                        err_body = e.read().decode("utf-8", "replace").replace("\n", " ").strip()
+                    except Exception:  # noqa: BLE001
+                        err_body = ""
+                snippet = f" [{err_body[:200]}]" if err_body else ""
+                code = getattr(e, "code", None)
+                self.last_http_code = code
+                if code == 400:
+                    if EFFORT and "reasoning_effort" not in dropped:
+                        log(f"AI fixer: {name} HTTP 400{snippet}; retrying without reasoning_effort")
+                        dropped.add("reasoning_effort")
+                        continue
+                    if MAX_TOKENS > 0 and "max_tokens" not in dropped:
+                        log(f"AI fixer: {name} HTTP 400{snippet}; retrying without max_tokens")
+                        dropped.add("max_tokens")
+                        continue
+                    if "response_format" not in dropped:
+                        log(f"AI fixer: {name} HTTP 400{snippet}; retrying without response_format")
+                        dropped.add("response_format")
+                        continue
+                    log(f"AI fixer: {name} failed: {e}{snippet}")
+                    return None
+                if code == 429:
+                    if any(tok in err_body.lower() for tok in QUOTA_MARKERS):
+                        self.exhausted_models.add(name)
+                        log(f"AI fixer: {name} quota exhausted (429), skipping{snippet}")
+                        return None
+                    if attempt == 0:
+                        wait = 15
+                    else:
+                        self.exhausted_models.add(name)
+                        wait = None
+                elif code in (500, 502, 503, 504):
+                    waits = (5, 15, None)
+                    wait = waits[attempt] if attempt < len(waits) else None
+                elif code is None:
+                    wait = 5 if attempt == 0 else None
+                else:
+                    wait = None
+                log(f"AI fixer: {name} failed: {e}{snippet}" + (f", retrying in {wait}s" if wait else ""))
+                if not wait:
+                    return None
+                time.sleep(wait)
+                attempt += 1
+
+    def _newest_models(self):
+        try:
+            req = urllib.request.Request(
+                self.url.rsplit("/chat/completions", 1)[0] + "/models",
+                headers={"Authorization": f"Bearer {self.key}"},
+            )
+            with urllib.request.urlopen(req, timeout=45) as r:
+                ids = [m.get("id", "") for m in json.load(r).get("data", [])]
+        except Exception as e:  # noqa: BLE001
+            log(f"AI fixer: cannot list models: {e}")
+            return []
+        return rank_discovered_models(ids, self.tried)
+
+    def chat_json(self, system_prompt, user_prompt):
+        quota_429_count = 0
+        if self.active_model and self.active_model not in self.exhausted_models:
+            ans = self._ask_once(self.active_model, system_prompt, user_prompt)
+            if ans is not None:
+                return ans
+            if self.last_http_code == 429:
+                quota_429_count += 1
+                if quota_429_count >= 2:
+                    raise RuntimeError("quota exhausted across multiple models (429)")
+
+        for name in self.tried:
+            if name == self.active_model or name in self.exhausted_models:
+                continue
+            ans = self._ask_once(name, system_prompt, user_prompt)
+            if ans is not None:
+                self.active_model = name
+                return ans
+            if self.last_http_code == 429:
+                quota_429_count += 1
+                if quota_429_count >= 2:
+                    raise RuntimeError("quota exhausted across multiple models (429)")
+
+        if os.environ.get("AI_DISCOVER", "1") == "1":
+            if self.discovered is None:
+                self.discovered = self._newest_models()
+            for name in self.discovered:
+                if name == self.active_model or name in self.exhausted_models:
+                    continue
+                ans = self._ask_once(name, system_prompt, user_prompt)
+                if ans is not None:
+                    log(f"::warning::AI fixer: configured model failed, {name} answered.")
+                    self.active_model = name
+                    return ans
+                if self.last_http_code == 429:
+                    quota_429_count += 1
+                    if quota_429_count >= 2:
+                        raise RuntimeError("quota exhausted across multiple models (429)")
+
+        raise RuntimeError("all AI models failed")
 
 
 def conflict_files():
@@ -75,71 +346,113 @@ def conflict_files():
     return [line.strip() for line in r.stdout.splitlines() if line.strip()]
 
 
-def verify(xray_bin):
-    cm = run(["git", "grep", "-n", "-E", r"^(<<<<<<<|=======|>>>>>>>)", "--", "app/", "native/", "docs/"])
-    if cm.returncode == 0 and cm.stdout.strip():
-        return False, "Leftover conflict markers:\n" + cm.stdout[:6000]
-    js_files = []
-    for pat in ("app/src/main/assets/webroot/*.js", "app/src/main/assets/webroot/i18n/*.js"):
-        js_files.extend(str(p.relative_to(ROOT)) for p in sorted(ROOT.glob(pat)))
-    for jf in js_files:
-        r = run(["node", "--check", jf])
-        if r.returncode != 0:
-            return False, f"node --check {jf} failed:\n" + (r.stdout + "\n" + r.stderr)[-4000:]
-    ci18n = run(["node", ".github/scripts/check-i18n.js"])
-    if ci18n.returncode != 0:
-        return False, "check-i18n.js failed:\n" + (ci18n.stdout + "\n" + ci18n.stderr)[-4000:]
-    if xray_bin and Path(xray_bin).is_file():
-        sm = run(["node", ".github/scripts/test-helper-xray.js", xray_bin])
-        if sm.returncode != 0:
-            return False, "test-helper-xray.js failed:\n" + (sm.stdout + "\n" + sm.stderr)[-6000:]
-    return True, "ok"
+def handle_delete_modify_conflicts(touched, summaries):
+    """Resolve DD/UD/DU unmerged entries deterministically without AI tokens."""
+    r = run(["git", "status", "--porcelain"])
+    for line in r.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        xy, path = line[:2], line[3:].strip()
+        if path.startswith('"') and path.endswith('"'):
+            path = path[1:-1]
+        if xy == "DD":
+            run(["git", "rm", "-f", "--", path])
+            touched.add(path)
+            msg = f"- `{path}`: both deleted -> `git rm`"
+            log("  " + msg)
+            summaries.append(msg)
+        elif xy == "UD":
+            # Upstream deleted, HEAD modified -> preserve our modification
+            run(["git", "add", "--", path])
+            touched.add(path)
+            msg = f"- `{path}`: upstream deleted, kept HEAD version"
+            log("  " + msg)
+            summaries.append(msg)
+        elif xy == "DU":
+            # HEAD deleted, upstream modified -> preserve our deletion
+            run(["git", "rm", "-f", "--", path])
+            touched.add(path)
+            msg = f"- `{path}`: HEAD deleted, kept deletion"
+            log("  " + msg)
+            summaries.append(msg)
 
 
-def call_ai(system_prompt, user_prompt, url, key, models):
-    dropped = set()
-    last_err = None
-    for model in models:
-        for attempt in range(4):
-            payload = {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "response_format": {"type": "json_object"},
-            }
-            if EFFORT and "reasoning_effort" not in dropped:
-                payload["reasoning_effort"] = EFFORT
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                method="POST",
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-                    data = json.load(resp)
-                return json.loads(data["choices"][0]["message"]["content"])
-            except urllib.error.HTTPError as e:
-                body = e.read().decode("utf-8", errors="replace")[:300]
-                last_err = f"{model}: HTTP {e.code} {body}"
-                if e.code == 400 and "reasoning_effort" not in dropped:
-                    dropped.add("reasoning_effort")
-                    continue
-                if e.code in (429, 500, 502, 503, 504) and attempt < 3:
-                    wait = 5 * (2 ** attempt)
-                    print(f"  transient HTTP {e.code}, retrying in {wait}s...")
-                    time.sleep(wait)
-                    continue
-                break
-            except Exception as e:
-                last_err = f"{model}: {e}"
-                if attempt < 2:
-                    time.sleep(5 * (2 ** attempt))
-                    continue
-                break
-    raise RuntimeError(last_err or "all AI models failed")
+def _find_en_block(text):
+    """Return (open_brace_idx, close_brace_idx) for the `en: { ... }` object block."""
+    m = re.search(r"\ben\s*:\s*\{", text)
+    if not m:
+        return None
+    start = m.end() - 1
+    depth = 0
+    in_str = None
+    escape = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == in_str:
+                in_str = None
+        else:
+            if ch in ("'", '"'):
+                in_str = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return start, i
+    return None
+
+
+def merge_i18n_deterministic(rel_path):
+    """0-token merge for i18n.js: keep HEAD split English-only file and add missing upstream en keys."""
+    run(["git", "checkout", "--ours", "--", rel_path])
+    fp = ROOT / rel_path
+    if not fp.is_file():
+        run(["git", "add", rel_path])
+        return "Kept split i18n.js (missing on disk)"
+    ours = fp.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    up_r = run(["git", "show", f"upstream/main:{rel_path}"])
+    if up_r.returncode != 0 or not up_r.stdout:
+        run(["git", "add", rel_path])
+        return "Kept split English-only i18n.js (no upstream copy)"
+    theirs = up_r.stdout.replace("\r\n", "\n")
+
+    ours_span = _find_en_block(ours)
+    theirs_span = _find_en_block(theirs)
+    if not ours_span or not theirs_span:
+        run(["git", "add", rel_path])
+        return "Kept split English-only i18n.js (en block not parsed)"
+
+    ours_en = ours[ours_span[0] + 1 : ours_span[1]]
+    theirs_en = theirs[theirs_span[0] + 1 : theirs_span[1]]
+
+    entry_re = re.compile(r"""^[ \t]*(['"])([^'"\n]+)\1\s*:\s*(['"])((?:\\.|(?!\3)[^\\\n])*)\3\s*,?[ \t]*$""", re.M)
+    existing_keys = {m.group(2) for m in entry_re.finditer(ours_en)}
+    new_lines = []
+    for m in entry_re.finditer(theirs_en):
+        key = m.group(2)
+        if key not in existing_keys:
+            existing_keys.add(key)
+            line = m.group(0).rstrip()
+            if not line.endswith(","):
+                line += ","
+            new_lines.append(line)
+
+    if new_lines:
+        insert_pos = ours_span[1]
+        prefix = ours[:insert_pos].rstrip()
+        if prefix and not prefix.endswith((",", "{")):
+            prefix += ","
+        merged = prefix + "\n" + "\n".join(new_lines) + "\n  " + ours[insert_pos:].lstrip(" ")
+        safe_write(rel_path, merged)
+        run(["git", "add", rel_path])
+        return f"Kept split English-only i18n.js + added {len(new_lines)} new en key(s) (0 tokens)"
+    run(["git", "add", rel_path])
+    return "Kept split English-only i18n.js (no new en keys, 0 tokens)"
 
 
 def safe_write(rel_path, content):
@@ -155,12 +468,135 @@ def safe_write(rel_path, content):
     return True
 
 
-def resolve_file_hunks(rel_path, url, key, models):
-    # Special fast-path: keep HEAD's split i18n.js cleanly without giant diff
+def apply_search_replace(rel_path, search, replace):
+    rel = rel_path.replace("\\", "/").lstrip("/")
+    if rel.startswith(".github/") or ".." in rel.split("/"):
+        return False, f"Refused protected path: {rel}"
+    target = (ROOT / rel).resolve()
+    if not str(target).startswith(str(ROOT) + os.sep) or not target.is_file():
+        return False, f"File does not exist: {rel}"
+    if not isinstance(search, str) or not search or not isinstance(replace, str):
+        return False, "search (non-empty) and replace (str) required"
+    cur = target.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    s = search.replace("\r\n", "\n")
+    rep = replace.replace("\r\n", "\n")
+    cnt = cur.count(s)
+    if cnt != 1:
+        return False, f"search text matched {cnt} times in {rel} (expected 1)"
+    with open(target, "w", encoding="utf-8", newline="\n") as f:
+        f.write(cur.replace(s, rep, 1))
+    return True, f"Edited {rel}"
+
+
+def verify(xray_bin, touched):
+    cm = run(["git", "grep", "-n", "-E", r"^(<<<<<<<|=======|>>>>>>>)", "--", "app/", "native/", "docs/"])
+    if cm.returncode == 0 and cm.stdout.strip():
+        return False, "Leftover conflict markers:\n" + cm.stdout[:4000]
+    js_files = []
+    for pat in ("app/src/main/assets/webroot/*.js", "app/src/main/assets/webroot/i18n/*.js"):
+        js_files.extend(str(p.relative_to(ROOT)).replace("\\", "/") for p in sorted(ROOT.glob(pat)))
+    for jf in js_files:
+        r = run(["node", "--check", jf])
+        if r.returncode != 0:
+            return False, f"node --check {jf} failed:\n" + (r.stdout + "\n" + r.stderr)[-4000:]
+    ci18n = run(["node", ".github/scripts/check-i18n.js"])
+    if ci18n.returncode != 0:
+        return False, "check-i18n.js failed:\n" + (ci18n.stdout + "\n" + ci18n.stderr)[-4000:]
+    gcc = shutil.which("gcc")
+    if gcc:
+        for p in sorted(touched):
+            if p.startswith("native/jni/service/") and p.endswith(".c") and (ROOT / p).is_file():
+                r = run([
+                    gcc, "-std=gnu11", "-D_GNU_SOURCE", "-fsyntax-only",
+                    '-DMV_XTABLES_LOCK="/system/etc/xtables.lock"', p,
+                ])
+                if r.returncode != 0:
+                    return False, f"gcc syntax check failed for {p}:\n" + (r.stdout + "\n" + r.stderr)[-4000:]
+    if xray_bin and Path(xray_bin).is_file():
+        sm = run(["node", ".github/scripts/test-helper-xray.js", xray_bin])
+        if sm.returncode != 0:
+            return False, "test-helper-xray.js failed:\n" + (sm.stdout + "\n" + sm.stderr)[-4000:]
+    return True, "ok"
+
+
+def _extract_snippet_blocks(err_text):
+    """Extract ±25-line snippets around error locations (capped at SNIPPET_CAP chars)."""
+    by_file = {}
+    order = []
+    # Match node --check / gcc / generic file:line
+    for m in re.finditer(r"((?:app|native)/[A-Za-z0-9_./-]+\.(?:js|c|h)):(\d+)", err_text):
+        p, ln = m.group(1), int(m.group(2))
+        if (ROOT / p).is_file():
+            if p not in by_file:
+                order.append(p)
+                by_file[p] = []
+            by_file[p].append(ln)
+    # Match file paths without line numbers
+    if not order:
+        for m in re.finditer(r"((?:app/src/main/assets/webroot|native/jni/service)/[A-Za-z0-9_./-]+\.(?:js|c|h))", err_text):
+            p = m.group(1)
+            if (ROOT / p).is_file() and p not in by_file:
+                order.append(p)
+                by_file[p] = []
+    if not order and "test-helper-xray.js" in err_text:
+        hp = "app/src/main/assets/webroot/helper.js"
+        if (ROOT / hp).is_file():
+            order.append(hp)
+            by_file[hp] = []
+
+    blocks = []
+    used = 0
+    for p in order[:3]:
+        lines = (ROOT / p).read_text(encoding="utf-8", errors="replace").splitlines()
+        total = len(lines)
+        err_lines = sorted(set(by_file[p]))
+        ranges = []
+        if err_lines:
+            for ln in err_lines[:2]:
+                lo = max(1, ln - 25)
+                hi = min(total, ln + 25)
+                if ranges and lo <= ranges[-1][1] + 1:
+                    ranges[-1] = (ranges[-1][0], max(ranges[-1][1], hi))
+                else:
+                    ranges.append((lo, hi))
+        elif p.endswith("helper.js") and "test-helper-xray.js" in err_text:
+            # Find the relevant outbound/inbound builder matching error keywords
+            kws = [k for k in ("vless", "vmess", "trojan", "shadowsocks", "socks", "http", "dokodemo", "freedom", "dns") if k in err_text.lower()]
+            hit_lines = []
+            for idx, line in enumerate(lines, start=1):
+                low = line.lower()
+                if any(f'"{k}"' in low or f"'{k}'" in low or f"build{k}" in low for k in kws):
+                    if "function " in low or "protocol" in low or "settings" in low:
+                        hit_lines.append(idx)
+                        if len(hit_lines) >= 2:
+                            break
+            if hit_lines:
+                for ln in hit_lines:
+                    ranges.append((max(1, ln - 10), min(total, ln + 45)))
+            else:
+                ranges.append((1, min(total, 120)))
+        else:
+            ranges.append((1, min(total, 100)))
+
+        for lo, hi in ranges:
+            numbered = "\n".join(f"{i:5d} {lines[i - 1]}" for i in range(lo, hi + 1))
+            blk = f"### {p} (lines {lo}-{hi} of {total})\n```\n{numbered}\n```\n"
+            if used + len(blk) > SNIPPET_CAP:
+                rem = SNIPPET_CAP - used
+                if rem > 300:
+                    blocks.append(blk[:rem] + "\n... [truncated]\n```\n")
+                    used = SNIPPET_CAP
+                break
+            blocks.append(blk)
+            used += len(blk)
+        if used >= SNIPPET_CAP:
+            break
+    return order, "\n".join(blocks)
+
+
+def resolve_file_hunks(rel_path, client):
     if rel_path == "app/src/main/assets/webroot/i18n.js":
-        run(["git", "checkout", "--ours", "--", rel_path])
-        run(["git", "add", rel_path])
-        return "Kept split English-only i18n.js structure"
+        return merge_i18n_deterministic(rel_path)
 
     fp = ROOT / rel_path
     if not fp.is_file():
@@ -174,8 +610,8 @@ def resolve_file_hunks(rel_path, url, key, models):
     lines_total = text.splitlines(keepends=True)
     hunks_payload = []
     for i, m in enumerate(matches):
-        before = text[:m.start()].splitlines()[-15:]
-        after = text[m.end():].splitlines()[:15]
+        before = text[: m.start()].splitlines()[-15:]
+        after = text[m.end() :].splitlines()[:15]
         hunks_payload.append(
             f"### Hunk {i}\n"
             f"Context before:\n```\n" + "\n".join(before) + "\n```\n"
@@ -184,13 +620,12 @@ def resolve_file_hunks(rel_path, url, key, models):
             f"Context after:\n```\n" + "\n".join(after) + "\n```\n"
         )
 
-    # Batch hunks in groups of at most 5 so each request stays tiny and fast
     repl_map = {}
     summary_parts = []
     for start in range(0, len(hunks_payload), 5):
-        chunk = hunks_payload[start:start + 5]
+        chunk = hunks_payload[start : start + 5]
         prompt = f"File: `{rel_path}` ({len(lines_total)} lines total)\n\n" + "\n".join(chunk)
-        res = call_ai(SYSTEM_HUNK, prompt, url, key, models)
+        res = client.chat_json(SYSTEM_HUNK, prompt)
         if res.get("cannot_fix"):
             raise RuntimeError(f"AI cannot_fix on {rel_path}: {res.get('summary', '')}")
         if res.get("summary"):
@@ -204,7 +639,7 @@ def resolve_file_hunks(rel_path, url, key, models):
     parts = []
     cursor = 0
     for i, m in enumerate(matches):
-        parts.append(text[cursor:m.start()])
+        parts.append(text[cursor : m.start()])
         if i not in repl_map:
             raise RuntimeError(f"AI omitted resolution for hunk {i} in {rel_path}")
         rep = repl_map[i].replace("\r\n", "\n")
@@ -213,98 +648,112 @@ def resolve_file_hunks(rel_path, url, key, models):
         parts.append(rep)
         cursor = m.end()
     parts.append(text[cursor:])
-    merged = "".join(parts)
-    if not safe_write(rel_path, merged):
+    if not safe_write(rel_path, "".join(parts)):
         raise RuntimeError(f"Refused unsafe write: {rel_path}")
     run(["git", "add", rel_path])
     return "; ".join(summary_parts) or f"Resolved {len(matches)} hunk(s)"
 
 
 def main():
+    start_time = time.monotonic()
     xray_bin = sys.argv[1] if len(sys.argv) > 1 else ""
     key = os.environ.get("AI_API_KEY", "").strip()
     url = os.environ.get("AI_API_URL", "").strip()
     model_raw = os.environ.get("AI_MODEL", "").strip()
     if not (key and url and model_raw):
-        print("AI fixer disabled: AI_API_KEY, AI_API_URL, or AI_MODEL not configured.")
+        log("AI fixer disabled: AI_API_KEY, AI_API_URL, or AI_MODEL not configured.")
         return 2
     models = [m.strip() for m in model_raw.split(",") if m.strip()]
+    client = LLMClient(key, url, models, start_time)
 
     touched = set()
     summaries = []
 
-    # Phase 1: resolve every conflicted file hunk-by-hunk
-    conflicts = conflict_files()
-    for rel in conflicts:
+    # Phase 0: handle DD/UD/DU unmerged entries without AI tokens
+    handle_delete_modify_conflicts(touched, summaries)
+
+    # Phase 1: resolve every conflicted file hunk-by-hunk (i18n.js uses 0-token merge)
+    for rel in conflict_files():
         touched.add(rel)
-        print(f"AI resolving hunks in {rel}...")
+        log(f"AI resolving hunks in {rel}...")
         try:
-            s = resolve_file_hunks(rel, url, key, models)
-            print(f"  -> {s}")
+            s = resolve_file_hunks(rel, client)
+            log(f"  -> {s}")
             summaries.append(f"- `{rel}`: {s}")
-        except Exception as e:
-            print(f"AI hunk resolution failed for {rel}: {e}")
+        except Exception as e:  # noqa: BLE001
+            log(f"AI hunk resolution failed for {rel}: {e}")
             return 1
 
-    # Phase 2: verify and heal any remaining syntax / i18n / xray -test errors
+    # Phase 2: verify and heal any remaining syntax / i18n / C / xray -test errors via snippets
     for rnd in range(1, MAX_ROUNDS + 1):
-        ok, err_text = verify(xray_bin)
+        if time.monotonic() - start_time >= MAX_SECONDS:
+            log(f"AI fixer: wall-clock deadline ({MAX_SECONDS}s) reached.")
+            return 1
+        ok, err_text = verify(xray_bin, touched)
         if ok and not conflict_files():
             break
-        targets = []
-        for m in re.finditer(r"(app/src/main/assets/webroot/[A-Za-z0-9_./-]+\.js)", err_text):
-            p = m.group(1)
-            if p not in targets and (ROOT / p).is_file():
-                targets.append(p)
-        if not targets and "test-helper-xray.js" in err_text:
-            targets.append("app/src/main/assets/webroot/helper.js")
-        if not targets:
-            print("Verification failed with no editable target:\n" + err_text[:3000])
+        targets, snippets = _extract_snippet_blocks(err_text)
+        if not targets or not snippets:
+            log("Verification failed with no editable target:\n" + err_text[:3000])
             return 1
-
-        fp = ROOT / targets[0]
-        txt = fp.read_text(encoding="utf-8", errors="replace")
-        if len(txt) > 150000:
-            print(f"File too large for full-file AI fix: {targets[0]}")
-            return 1
-        prompt = f"Round {rnd}/{MAX_ROUNDS}.\nError:\n{err_text}\n\n=== FILE: {targets[0]} ===\n{txt}\n"
-        print(f"AI error-fix round {rnd}/{MAX_ROUNDS}: {targets[0]}")
+        prompt = (
+            f"Round {rnd}/{MAX_ROUNDS}.\n"
+            f"Error:\n{err_text[:2500]}\n\n"
+            f"## Relevant Snippets\n{snippets}\n"
+        )
+        log(f"AI error-fix round {rnd}/{MAX_ROUNDS}: targets={targets[:3]}")
         try:
-            res = call_ai(SYSTEM_FIX, prompt, url, key, models)
-        except Exception as e:
-            print(f"AI call failed: {e}")
+            res = client.chat_json(SYSTEM_FIX, prompt)
+        except Exception as e:  # noqa: BLE001
+            log(f"AI call failed: {e}")
             return 1
         if res.get("cannot_fix"):
-            print("AI reported cannot_fix:", res.get("summary", ""))
+            log(f"AI reported cannot_fix: {res.get('summary', '')}")
             return 1
         edits = res.get("edits") or []
         if not edits:
-            print("AI returned no edits:", res.get("summary", ""))
+            log(f"AI returned no edits: {res.get('summary', '')}")
             return 1
+        applied = 0
         for ed in edits:
-            p = ed.get("path", "").replace("\\", "/")
-            c = ed.get("content")
-            if p and isinstance(c, str) and safe_write(p, c):
-                run(["git", "add", p])
-                touched.add(p)
-        summaries.append(f"- Round {rnd} fix: {res.get('summary', 'updated')}")
+            p = (ed.get("path") or "").replace("\\", "/")
+            s_txt = ed.get("search")
+            r_txt = ed.get("replace")
+            if p and isinstance(s_txt, str) and isinstance(r_txt, str):
+                ok_ed, msg = apply_search_replace(p, s_txt, r_txt)
+                log(f"  edit -> {msg}")
+                if ok_ed:
+                    run(["git", "add", p])
+                    touched.add(p)
+                    applied += 1
+        if applied == 0:
+            log("AI edits failed to match uniquely.")
+            summaries.append(f"- Round {rnd} edits did not match uniquely")
+            continue
+        summaries.append(f"- Round {rnd} fix: {res.get('summary', 'updated')} ({applied} edit(s))")
 
-    ok, err_text = verify(xray_bin)
+    ok, err_text = verify(xray_bin, touched)
     if not ok or conflict_files():
-        print("Verification still failing after AI heal:\n" + err_text[:3000])
+        log("Verification still failing after AI heal:\n" + err_text[:3000])
         return 1
 
+    elapsed = time.monotonic() - start_time
     mode = "pr" if (touched & SENSITIVE_FILES) else "direct"
+    stats_line = (
+        f"calls={client.total_calls}, tokens={client.total_tokens} "
+        f"(in={client.prompt_tokens}, out={client.completion_tokens}), elapsed={elapsed:.1f}s"
+    )
     (ROOT / ".git" / "ai-mode").write_text(mode + "\n", encoding="utf-8")
     report = (
         f"## AI Heal Summary (mode: `{mode}`)\n\n"
+        f"- **Stats:** {stats_line}\n\n"
         + ("\n".join(summaries) if summaries else "- Clean merge verified.")
         + "\n\n### Touched files\n"
         + "\n".join(f"- `{p}`" for p in sorted(touched))
         + "\n"
     )
     (ROOT / ".git" / "ai-report.md").write_text(report, encoding="utf-8")
-    print(f"AI heal passed (mode={mode}).")
+    log(f"AI heal passed (mode={mode}, {stats_line}).")
     return 0
 
 

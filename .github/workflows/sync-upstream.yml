@@ -180,6 +180,7 @@ jobs:
           if ! verify_all > /tmp/sync-verify.log 2>&1; then
             echo "Conflicts or smoke-test failure detected; running AI heal..."
             tail -n 60 /tmp/sync-verify.log || true
+            [ -x "$XRAY_BIN" ] || build_xray_smoke || true
             used_ai=1
             set +e
             python3 .github/scripts/ai_heal_v2ray.py "$XRAY_BIN" > /tmp/ai-heal.log 2>&1
@@ -190,20 +191,24 @@ jobs:
               git merge --abort 2>/dev/null || true
               git reset --hard HEAD
               git clean -fd
-              summary_str=$(IFS=', '; echo "${changes_desc[*]}")
-              issue_title="Upstream sync conflict: ${summary_str}"
-              reason="AI fixer could not produce a passing build/smoke-test."
-              [ "$ai_rc" -eq 2 ] && reason="AI secrets (AI_API_KEY / AI_API_URL / AI_MODEL) are not configured on this repository."
-              body=$(printf 'Auto-sync (%s) failed verification and aborted safely without modifying `%s`.\n\n**Reason:** %s\n\n### Run\n%s/%s/actions/runs/%s\n' \
-                "$summary_str" "$TARGET_BRANCH" "$reason" \
-                "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
-              existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 50 --json number,title \
-                --jq '.[] | select(.title | startswith("Upstream sync conflict:")) | .number' | head -n 1 || true)
-              if [ -n "$existing" ]; then
-                gh issue edit "$existing" --repo "$GITHUB_REPOSITORY" --title "$issue_title"
-                gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+              if [ "${{ inputs.dry_run }}" != "true" ]; then
+                summary_str=$(IFS=', '; echo "${changes_desc[*]}")
+                issue_title="Upstream sync conflict: ${summary_str}"
+                reason="AI fixer could not produce a passing build/smoke-test."
+                [ "$ai_rc" -eq 2 ] && reason="AI secrets (AI_API_KEY / AI_API_URL / AI_MODEL) are not configured on this repository."
+                body=$(printf 'Auto-sync (%s) failed verification and aborted safely without modifying `%s`.\n\n**Reason:** %s\n\n### Run\n%s/%s/actions/runs/%s\n' \
+                  "$summary_str" "$TARGET_BRANCH" "$reason" \
+                  "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+                existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 50 --json number,title \
+                  --jq '.[] | select(.title | startswith("Upstream sync conflict:")) | .number' | head -n 1 || true)
+                if [ -n "$existing" ]; then
+                  gh issue edit "$existing" --repo "$GITHUB_REPOSITORY" --title "$issue_title"
+                  gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+                else
+                  gh issue create --repo "$GITHUB_REPOSITORY" --title "$issue_title" --body "$body"
+                fi
               else
-                gh issue create --repo "$GITHUB_REPOSITORY" --title "$issue_title" --body "$body"
+                echo "Dry run: skipped opening/updating conflict Issue."
               fi
               exit 0
             fi
