@@ -984,5 +984,6 @@ i18n["ru"] = {
     "lbl_pg_maxrtt": "Макс. RTT (leastLoad)",
     "lbl_pg_tolerance": "Допуск (leastLoad)",
     "modal_qr_title": "QR-код узла",
-    "btn_save_qr": "Сохранить PNG"
+    "btn_save_qr": "Сохранить PNG",
+    "confirm_refresh_sub": "Подписка «{name}» уже использует эту ссылку.\nОбновить её список узлов?",
 };

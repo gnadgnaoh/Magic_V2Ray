@@ -988,8 +988,9 @@ const i18n = {
         "warn_plain_vless_ok": "Connect anyway",
         "warn_plain_trojan": "⚠ Node {name} uses Trojan without TLS.\nTrojan has no encryption of its own, so traffic between this device and the server is sent in plaintext: anyone on the path (ISP, Wi-Fi, carrier) can read it, including destinations and the password, and the protocol is easy to fingerprint and block. Only continue if the link is trusted (LAN / private network).",
         "confirm_ok": "OK",
-        "confirm_cancel": "Cancel"
-    }
+        "confirm_cancel": "Cancel",
+        "confirm_refresh_sub": "Subscription \"{name}\" already uses this link.\nReload its node list?",
+}
 };
 
 // Loads i18n/<lang>.js once, then calls cb (also when it fails: t() falls back to English).

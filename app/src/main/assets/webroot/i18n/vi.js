@@ -984,5 +984,6 @@ i18n["vi"] = {
     "lbl_pg_maxrtt": "RTT tối đa (leastLoad)",
     "lbl_pg_tolerance": "Dung sai (leastLoad)",
     "modal_qr_title": "Mã QR của Node",
-    "btn_save_qr": "Lưu PNG"
+    "btn_save_qr": "Lưu PNG",
+    "confirm_refresh_sub": "Gói đăng ký \"{name}\" đã dùng liên kết này.\nTải lại danh sách nút?",
 };

@@ -984,5 +984,6 @@ i18n["zh"] = {
     "lbl_pg_maxrtt": "最大 RTT (leastLoad)",
     "lbl_pg_tolerance": "容差 (leastLoad)",
     "modal_qr_title": "节点二维码",
-    "btn_save_qr": "保存 PNG"
+    "btn_save_qr": "保存 PNG",
+    "confirm_refresh_sub": "订阅“{name}”已使用此链接。\n是否重新加载其节点？",
 };
