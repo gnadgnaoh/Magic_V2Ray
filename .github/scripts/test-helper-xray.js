@@ -17,11 +17,13 @@ if (!xrayBin || !fs.existsSync(xrayBin)) {
     process.exit(1);
 }
 
-const helperPath = path.resolve(__dirname, '../../app/src/main/assets/webroot/helper.js');
-const code = fs.readFileSync(helperPath, 'utf8');
+const webrootDir = path.resolve(__dirname, '../../app/src/main/assets/webroot');
+const varsCode = fs.readFileSync(path.join(webrootDir, 'vars.js'), 'utf8');
+const code = fs.readFileSync(path.join(webrootDir, 'helper.js'), 'utf8');
 
 const sandbox = {
     console,
+    window: {},
     URL,
     URLSearchParams,
     TextEncoder,
@@ -32,6 +34,7 @@ const sandbox = {
     clearTimeout,
 };
 vm.createContext(sandbox);
+vm.runInContext(varsCode, sandbox, { filename: 'vars.js' });
 vm.runInContext(code, sandbox, { filename: 'helper.js' });
 
 if (typeof sandbox.convert_uri_to_xray_json !== 'function') {
