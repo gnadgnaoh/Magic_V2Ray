@@ -990,6 +990,8 @@ const i18n = {
         "confirm_ok": "OK",
         "confirm_cancel": "Cancel",
         "confirm_refresh_sub": "Subscription \"{name}\" already uses this link.\nReload its node list?",
+        "toast_route_node_invalid": "Node unavailable. Please select another node.",
+        "toast_route_node_updated": "Routing node updated.",
 }
 };
 

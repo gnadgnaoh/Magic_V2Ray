@@ -986,4 +986,6 @@ i18n["zh-tw"] = {
     "modal_qr_title": "節點 QR 碼",
     "btn_save_qr": "儲存 PNG",
     "confirm_refresh_sub": "訂閱「{name}」已使用此連結。\n是否重新載入其節點？",
+    "toast_route_node_invalid": "節點失效，請重新選擇。",
+    "toast_route_node_updated": "路由節點已更新。",
 };

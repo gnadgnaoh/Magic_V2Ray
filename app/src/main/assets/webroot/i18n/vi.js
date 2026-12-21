@@ -986,4 +986,6 @@ i18n["vi"] = {
     "modal_qr_title": "Mã QR của Node",
     "btn_save_qr": "Lưu PNG",
     "confirm_refresh_sub": "Gói đăng ký \"{name}\" đã dùng liên kết này.\nTải lại danh sách nút?",
+    "toast_route_node_invalid": "Nút không khả dụng. Vui lòng chọn lại.",
+    "toast_route_node_updated": "Đã cập nhật nút định tuyến.",
 };

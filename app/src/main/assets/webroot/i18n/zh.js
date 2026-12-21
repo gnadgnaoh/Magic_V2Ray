@@ -986,4 +986,6 @@ i18n["zh"] = {
     "modal_qr_title": "节点二维码",
     "btn_save_qr": "保存 PNG",
     "confirm_refresh_sub": "订阅“{name}”已使用此链接。\n是否重新加载其节点？",
+    "toast_route_node_invalid": "节点失效，请重新选择。",
+    "toast_route_node_updated": "路由节点已更新。",
 };

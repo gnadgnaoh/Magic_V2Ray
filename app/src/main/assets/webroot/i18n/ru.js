@@ -986,4 +986,6 @@ i18n["ru"] = {
     "modal_qr_title": "QR-код узла",
     "btn_save_qr": "Сохранить PNG",
     "confirm_refresh_sub": "Подписка «{name}» уже использует эту ссылку.\nОбновить её список узлов?",
+    "toast_route_node_invalid": "Узел недоступен. Выберите другой узел.",
+    "toast_route_node_updated": "Узел маршрутизации обновлён.",
 };
