@@ -57,6 +57,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: core/xray-core/go.mod
+          cache-dependency-path: core/xray-core/go.sum
 
       - name: Check all 3 upstreams, merge, smoke-test & trigger build
         run: |
