@@ -21,9 +21,12 @@ const webrootDir = path.resolve(__dirname, '../../app/src/main/assets/webroot');
 const varsCode = fs.readFileSync(path.join(webrootDir, 'vars.js'), 'utf8');
 const code = fs.readFileSync(path.join(webrootDir, 'helper.js'), 'utf8');
 
+const { webcrypto } = require('crypto');
+
 const sandbox = {
     console,
     window: {},
+    crypto: webcrypto,
     URL,
     URLSearchParams,
     TextEncoder,
@@ -34,8 +37,8 @@ const sandbox = {
     clearTimeout,
 };
 vm.createContext(sandbox);
-vm.runInContext(varsCode, sandbox, { filename: 'vars.js' });
 vm.runInContext(code, sandbox, { filename: 'helper.js' });
+vm.runInContext(varsCode, sandbox, { filename: 'vars.js' });
 
 if (typeof sandbox.convert_uri_to_xray_json !== 'function') {
     console.error('convert_uri_to_xray_json not found in helper.js');
@@ -99,7 +102,20 @@ let failed = 0;
 
 try {
     for (const tc of cases) {
-        const res = sandbox.convert_uri_to_xray_json(tc.uri, tc.settings);
+        const rawRes = sandbox.convert_uri_to_xray_json(tc.uri, tc.settings);
+        if (!rawRes) {
+            console.error(`[FAIL] ${tc.name}: helper.js returned empty`);
+            failed++;
+            continue;
+        }
+        let res;
+        try {
+            res = typeof rawRes === 'string' ? JSON.parse(rawRes) : rawRes;
+        } catch (e) {
+            console.error(`[FAIL] ${tc.name}: invalid JSON from helper.js: ${e.message}`);
+            failed++;
+            continue;
+        }
         if (!res || res.error) {
             console.error(`[FAIL] ${tc.name}: helper.js error: ${res ? res.error : 'null'}`);
             failed++;
