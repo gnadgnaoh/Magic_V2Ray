@@ -236,6 +236,8 @@ i18n["zh-tw"] = {
     "lbl_frag_packets": "分片目標封包",
     "lbl_frag_length": "分片長度（最小-最大）",
     "lbl_frag_interval": "分片間隔（最小-最大）",
+    "lbl_tcpfastopen": "TCP Fast Open（快速開啟）",
+    "desc_tcpfastopen": "在連線伺服器的 SYN 封包中就攜帶資料（sockopt.tcpFastOpen）。需要核心與伺服器支援。",
     "group_network": "網路介面",
     "lbl_networkmode": "代理套用範圍",
     "desc_networkmode": "限制透過代理轉發流量的網路介面",

@@ -236,6 +236,8 @@ i18n["vi"] = {
     "lbl_frag_packets": "Đối tượng gói phân mảnh",
     "lbl_frag_length": "Độ dài phân mảnh (min-max)",
     "lbl_frag_interval": "Độ trễ phân mảnh (min-max)",
+    "lbl_tcpfastopen": "TCP Fast Open",
+    "desc_tcpfastopen": "Gửi dữ liệu ngay trong gói SYN khi kết nối tới server (sockopt.tcpFastOpen). Cần kernel và server hỗ trợ.",
     "group_network": "Giao diện mạng mạch vòng",
     "lbl_networkmode": "Áp dụng proxy theo mạng",
     "desc_networkmode": "Giới hạn giao diện mạng nào sẽ được định tuyến qua proxy",

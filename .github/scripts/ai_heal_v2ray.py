@@ -392,8 +392,8 @@ def handle_delete_modify_conflicts(touched, summaries):
             summaries.append(msg)
 
 
-def _find_en_block(text):
-    m = re.search(r"\ben\s*:\s*\{", text)
+def _find_lang_block(text, lang):
+    m = re.search(rf"""(?:^|[\s,{{])['"]?{re.escape(lang)}['"]?\s*:\s*\{{""", text)
     if not m:
         return None
     start = m.end() - 1
@@ -421,57 +421,91 @@ def _find_en_block(text):
     return None
 
 
-def merge_i18n_deterministic(rel_path):
-    """0-token merge for i18n.js: keep HEAD split English-only file and add missing upstream en keys."""
-    run(["git", "checkout", "--ours", "--", rel_path])
-    fp = ROOT / rel_path
-    if not fp.is_file():
-        run(["git", "add", rel_path])
-        return "Kept split i18n.js (missing on disk)"
-    ours = fp.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+def _insert_missing_keys(file_path, target_lang_block, theirs_body, entry_re, indent="    "):
+    if not file_path.is_file():
+        return 0
+    cur = file_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    if target_lang_block is not None:
+        span = _find_lang_block(cur, target_lang_block)
+        if not span:
+            return 0
+        body = cur[span[0] + 1 : span[1]]
+        insert_pos = span[1]
+    else:
+        span = _find_lang_block(cur, "Object.assign")
+        last_brace = cur.rfind("}")
+        if last_brace < 0:
+            return 0
+        body = cur[:last_brace]
+        insert_pos = last_brace
+
+    existing_keys = {m.group(1) for m in entry_re.finditer(body)}
+    new_lines = []
+    for m in entry_re.finditer(theirs_body):
+        key = m.group(1)
+        if key not in existing_keys:
+            existing_keys.add(key)
+            quote = m.group(2)
+            val = m.group(3)
+            new_lines.append(f'{indent}"{key}": {quote}{val}{quote},')
+    if not new_lines:
+        return 0
+    prefix = cur[:insert_pos].rstrip()
+    if prefix and not prefix.endswith((",", "{")):
+        prefix += ","
+    merged = prefix + "\n" + "\n".join(new_lines) + "\n" + cur[insert_pos:]
+    with open(file_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(merged)
+    return len(new_lines)
+
+
+def merge_i18n_deterministic(rel_path, touched=None):
+    """0-token merge for i18n.js: keep HEAD split English-only file and route new keys to all 5 split files."""
+    # Read upstream side BEFORE checkout --ours clears stage :3
     up_r = None
-    for ref in ("CHERRY_PICK_HEAD", "MERGE_HEAD", "upstream/main"):
-        cand = run(["git", "show", f"{ref}:{rel_path}"])
+    for ref in (f":3:{rel_path}", f"CHERRY_PICK_HEAD:{rel_path}", f"MERGE_HEAD:{rel_path}", f"upstream/main:{rel_path}"):
+        cand = run(["git", "show", ref])
         if cand.returncode == 0 and cand.stdout:
             up_r = cand
             break
-    if up_r is None:
+
+    run(["git", "checkout", "--ours", "--", rel_path])
+    fp = ROOT / rel_path
+    if up_r is None or not fp.is_file():
         run(["git", "add", rel_path])
         return "Kept split English-only i18n.js (no upstream copy)"
+
     theirs = up_r.stdout.replace("\r\n", "\n")
+    entry_re = re.compile(r"""^[ \t]*['"]?([A-Za-z0-9_]+)['"]?\s*:\s*(['"])((?:\\.|(?!\2)[^\\\n])*)\2\s*,?[ \t]*$""", re.M)
+    total_added = 0
+    details = []
 
-    ours_span = _find_en_block(ours)
-    theirs_span = _find_en_block(theirs)
-    if not ours_span or not theirs_span:
-        run(["git", "add", rel_path])
-        return "Kept split English-only i18n.js (en block not parsed)"
+    en_span = _find_lang_block(theirs, "en")
+    if en_span:
+        en_body = theirs[en_span[0] + 1 : en_span[1]]
+        n = _insert_missing_keys(fp, "en", en_body, entry_re, indent="        ")
+        if n:
+            total_added += n
+            details.append(f"en+{n}")
 
-    ours_en = ours[ours_span[0] + 1 : ours_span[1]]
-    theirs_en = theirs[theirs_span[0] + 1 : theirs_span[1]]
+    for lang in ("zh", "zh-tw", "vi", "ru"):
+        l_span = _find_lang_block(theirs, lang)
+        if not l_span:
+            continue
+        l_body = theirs[l_span[0] + 1 : l_span[1]]
+        l_rel = f"app/src/main/assets/webroot/i18n/{lang}.js"
+        n = _insert_missing_keys(ROOT / l_rel, None, l_body, entry_re, indent="    ")
+        if n:
+            total_added += n
+            details.append(f"{lang}+{n}")
+            run(["git", "add", l_rel])
+            if touched is not None:
+                touched.add(l_rel)
 
-    entry_re = re.compile(r"""^[ \t]*(['"])([^'"\n]+)\1\s*:\s*(['"])((?:\\.|(?!\3)[^\\\n])*)\3\s*,?[ \t]*$""", re.M)
-    existing_keys = {m.group(2) for m in entry_re.finditer(ours_en)}
-    new_lines = []
-    for m in entry_re.finditer(theirs_en):
-        key = m.group(2)
-        if key not in existing_keys:
-            existing_keys.add(key)
-            line = m.group(0).rstrip()
-            if not line.endswith(","):
-                line += ","
-            new_lines.append(line)
-
-    if new_lines:
-        insert_pos = ours_span[1]
-        prefix = ours[:insert_pos].rstrip()
-        if prefix and not prefix.endswith((",", "{")):
-            prefix += ","
-        merged = prefix + "\n" + "\n".join(new_lines) + "\n  " + ours[insert_pos:].lstrip(" ")
-        safe_write(rel_path, merged)
-        run(["git", "add", rel_path])
-        return f"Kept split English-only i18n.js + added {len(new_lines)} new en key(s) (0 tokens)"
     run(["git", "add", rel_path])
-    return "Kept split English-only i18n.js (no new en keys, 0 tokens)"
+    if total_added:
+        return f"Kept split i18n.js + added ({', '.join(details)}) (0 tokens)"
+    return "Kept split English-only i18n.js (no new keys, 0 tokens)"
 
 
 def safe_write(rel_path, content):
@@ -729,7 +763,7 @@ def resolve_all_conflicts_batched(conflicts, client, touched, summaries):
     for rel in conflicts:
         touched.add(rel)
         if rel == "app/src/main/assets/webroot/i18n.js":
-            msg = merge_i18n_deterministic(rel)
+            msg = merge_i18n_deterministic(rel, touched)
             log(f"  -> {msg}")
             summaries.append(f"- `{rel}`: {msg}")
             continue

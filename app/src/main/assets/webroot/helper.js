@@ -1338,6 +1338,7 @@ function _defaultGenSettings(optional_settings) {
         fragment_packets: "tlshello",
         fragment_length: "50-100",
         fragment_interval: "10-20",
+        tcpFastOpen: false,
         mtu: 1350,
         dnsViaProxy: true,
         hijackDns: true,
@@ -2009,6 +2010,11 @@ function convert_uri_to_xray_json(uri, optional_settings, is_nonroot = false) {
     }
     const outbound = built.outbound;
     const isDirectOnly = built.isDirectOnly;
+
+    // TCP Fast Open: streamSettings.sockopt.tcpFastOpen = true on every proxy outbound (not on `direct`)
+    if (settings.tcpFastOpen && !isDirectOnly) {
+        outbound.streamSettings.sockopt.tcpFastOpen = true;
+    }
 
     const dnsOutboundTag = settings.dnsViaProxy ? "proxy" : "direct";
     // Hijack DNS: client DNS (port 53 from tun-in / socks-test-in) goes to the

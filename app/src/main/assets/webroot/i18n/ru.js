@@ -236,6 +236,8 @@ i18n["ru"] = {
     "lbl_frag_packets": "Целевые пакеты фрагментации",
     "lbl_frag_length": "Длина фрагмента (мин-макс)",
     "lbl_frag_interval": "Интервал фрагментации (мин-макс)",
+    "lbl_tcpfastopen": "TCP Fast Open",
+    "desc_tcpfastopen": "Отправлять данные уже в SYN при подключении к серверу (sockopt.tcpFastOpen). Нужна поддержка ядра и сервера.",
     "group_network": "Сетевые интерфейсы",
     "lbl_networkmode": "Применять прокси на",
     "desc_networkmode": "Ограничить, какие сетевые интерфейсы маршрутизируются через прокси",

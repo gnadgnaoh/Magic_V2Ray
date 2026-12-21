@@ -240,6 +240,8 @@ const i18n = {
         "lbl_frag_packets": "Fragment packets target",
         "lbl_frag_length": "Fragment length (min-max)",
         "lbl_frag_interval": "Fragment interval (min-max)",
+        "lbl_tcpfastopen": "TCP Fast Open",
+        "desc_tcpfastopen": "Send data already in the SYN of the connection to the server (sockopt.tcpFastOpen). Needs kernel and server support.",
         "group_network": "Network interfaces",
         "lbl_networkmode": "Apply proxy on",
         "desc_networkmode": "Restrict which network interfaces are routed through the proxy",
