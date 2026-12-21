@@ -136,7 +136,8 @@ try {
         try {
             execFileSync(xrayBin, ['run', '-test', '-c', cfgFile], {
                 stdio: ['ignore', 'pipe', 'pipe'],
-                timeout: 15000
+                timeout: 15000,
+                env: { ...process.env, XRAY_LOCATION_ASSET: path.resolve(__dirname, '../../module/bin') }
             });
             console.log(`[PASS] ${tc.name}`);
         } catch (err) {
